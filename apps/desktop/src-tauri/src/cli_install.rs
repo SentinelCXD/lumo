@@ -189,13 +189,16 @@ async fn activate_directory(stage: &Path, active: &Path) -> Result<(), String> {
     // Windows virus scanners and a just-exited native CLI can retain a short
     // sharing lock. Retry only those OS errors, with a fixed upper bound; the
     // authoritative current.json is untouched until this move has succeeded.
-    for attempt in 0..8u32 {
+    // Allow about 4.8 seconds: real Node/npm shutdown locks can outlive the
+    // previous 1.6-second window on Windows runners and user machines.
+    const ATTEMPTS: u32 = 16;
+    for attempt in 0..ATTEMPTS {
         match tokio::fs::rename(stage, active).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if cfg!(windows)
                     && matches!(error.raw_os_error(), Some(5 | 32 | 33))
-                    && attempt < 7
+                    && attempt + 1 < ATTEMPTS
                     && !active.exists()
                 {
                     tokio::time::sleep(Duration::from_millis(25 * (1 << attempt.min(4)))).await;
@@ -1221,7 +1224,7 @@ mod tests {
             .open(stage.join("cli.exe"))
             .unwrap();
         let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_secs(2));
             drop(file);
         });
         activate_directory(&stage, &active).await.unwrap();
@@ -1231,6 +1234,23 @@ mod tests {
             b"verified-content"
         );
         assert!(!stage.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn activation_preserves_an_existing_generation_and_the_staged_files() {
+        let root = std::env::temp_dir().join(format!("lumo-activate-existing-{}", uuid::Uuid::new_v4()));
+        let stage = root.join("stage");
+        let active = root.join("active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(stage.join("content"), b"new-generation").unwrap();
+        std::fs::write(active.join("content"), b"old-generation").unwrap();
+
+        let error = activate_directory(&stage, &active).await.unwrap_err();
+
+        assert!(error.contains("已保留旧版本"));
+        assert_eq!(std::fs::read(stage.join("content")).unwrap(), b"new-generation");
+        assert_eq!(std::fs::read(active.join("content")).unwrap(), b"old-generation");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(unix)]
