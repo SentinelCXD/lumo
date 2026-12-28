@@ -26,7 +26,7 @@ pub(crate) fn configure(cmd: &mut Command, req: &RunRequest) -> Result<Option<Se
     if !uses_settings(req) {
         return Ok(None);
     }
-    let source = super::cline::mcp_settings_path(&req.agent)?;
+    let source = super::cline::mcp_settings_path(&req.agent, cmd.as_std().get_current_dir())?;
     let mut saved = match fs::read(source) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .map_err(|_| "Cline MCP 配置无效，请检查原生 MCP 设置。")?,

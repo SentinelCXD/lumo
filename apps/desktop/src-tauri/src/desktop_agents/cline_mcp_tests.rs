@@ -24,7 +24,7 @@ fn settings_file(cmd: &Command) -> PathBuf {
 fn native_settings_merge_all_transports_and_live_only_with_the_child() {
     let root = crate::data_paths::scratch(&format!("cline-mcp-{}", uuid::Uuid::new_v4())).unwrap();
     let req = request(root.path());
-    let source = super::super::cline::mcp_settings_path(&req.agent).unwrap();
+    let source = super::super::cline::mcp_settings_path(&req.agent, Some(root.path())).unwrap();
     fs::create_dir_all(source.parent().unwrap()).unwrap();
     let original = json!({"future":true,"mcpServers":{
         "native":{"transport":{"type":"stdio","command":"native"},"disabled":true},
@@ -127,8 +127,19 @@ fn native_paths_follow_explicit_cli_options_and_malformed_settings_fail_closed()
         source.to_string_lossy().into_owned(),
     );
     assert_eq!(
-        super::super::cline::mcp_settings_path(&req.agent).unwrap(),
+        super::super::cline::mcp_settings_path(&req.agent, Some(root.path())).unwrap(),
         source
+    );
+    req.agent
+        .env
+        .insert("CLINE_MCP_SETTINGS_PATH".into(), "relative-mcp.json".into());
+    assert_eq!(
+        super::super::cline::mcp_settings_path(&req.agent, Some(root.path())).unwrap(),
+        root.path().join("relative-mcp.json")
+    );
+    req.agent.env.insert(
+        "CLINE_MCP_SETTINGS_PATH".into(),
+        source.to_string_lossy().into_owned(),
     );
     for invalid in [
         "null",

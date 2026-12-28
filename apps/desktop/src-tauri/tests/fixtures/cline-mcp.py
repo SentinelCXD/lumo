@@ -28,7 +28,7 @@ for line in sys.stdin:
         assert request["params"]["mcpServers"] == [], "Use native settings exactly once"
         result = {"sessionId": "cline-mcp-fixture"}
     elif method == "session/prompt":
-        server = settings["mcpServers"]["lumo_resource_probe"]
+        server = settings["mcpServers"][os.environ.get("CLINE_QA_PROBE_SERVER", "lumo_resource_probe")]
         requests = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             {"id": 2, "method": "tools/list"},

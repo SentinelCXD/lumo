@@ -7,7 +7,20 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 pub(crate) fn settings_path(agent: &Agent, cwd: Option<&Path>) -> Result<PathBuf, String> {
-    let path = settings_file(agent, "CLINE_PROVIDER_SETTINGS_PATH", "providers.json")?;
+    resolve_path(
+        settings_file(agent, "CLINE_PROVIDER_SETTINGS_PATH", "providers.json")?,
+        cwd,
+    )
+}
+
+pub(crate) fn mcp_settings_path(agent: &Agent, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    resolve_path(
+        settings_file(agent, "CLINE_MCP_SETTINGS_PATH", "cline_mcp_settings.json")?,
+        cwd,
+    )
+}
+
+fn resolve_path(path: PathBuf, cwd: Option<&Path>) -> Result<PathBuf, String> {
     if path.is_absolute() {
         return Ok(path);
     }
@@ -15,10 +28,6 @@ pub(crate) fn settings_path(agent: &Agent, cwd: Option<&Path>) -> Result<PathBuf
     std::path::absolute(cwd.unwrap_or_else(|| Path::new(".")))
         .map(|cwd| cwd.join(path))
         .map_err(|_| "无法解析 Cline 配置目录，请检查 Agent 启动目录。".into())
-}
-
-pub(crate) fn mcp_settings_path(agent: &Agent) -> Result<PathBuf, String> {
-    settings_file(agent, "CLINE_MCP_SETTINGS_PATH", "cline_mcp_settings.json")
 }
 
 fn settings_file(agent: &Agent, override_key: &str, filename: &str) -> Result<PathBuf, String> {

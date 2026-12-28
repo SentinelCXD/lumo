@@ -11,3 +11,5 @@ Cline 的 API Key 供应商配置从其 `data/settings/providers.json` 读取。
 ## MCP
 
 Cline 可使用 Lumo 中启用的 MCP，支持 stdio、Streamable HTTP 和 SSE。桌面内置 CLI 与独立 CLI 均通过 `--acp` 接入；Lumo 在启动前将当前会话的 MCP 合并到进程专属配置，并使用 Cline 本地会话后端，避免已有 Cline Hub 忽略新配置。原生 MCP 配置保留，同名服务以 Lumo 当前配置为准，原文件不被改写。配置变更在下一轮重新建立连接时生效，连接退出后删除临时文件；原生 MCP 设置变化也会使空闲连接失效。MCP 调用继续遵循 Lumo 的工具审批设置。
+
+原生 MCP 文件与供应商配置共用启动目录解析规则：相对的配置目录和 `CLINE_MCP_SETTINGS_PATH` 均以 Agent 实际启动的任务目录为基准，配置合并与连接缓存读取同一路径。不同任务目录的原生服务合入各自的进程配置；临时配置在对应进程退出、被替换或启动失败后清理。

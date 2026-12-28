@@ -1,6 +1,10 @@
 use super::*;
 
 #[cfg(unix)]
+#[path = "cline_mcp/relative_paths.rs"]
+mod relative_paths;
+
+#[cfg(unix)]
 #[tokio::test]
 async fn cline_launch_and_restart_read_native_mcp_settings_and_cleanup() {
     use std::os::unix::fs::PermissionsExt;
