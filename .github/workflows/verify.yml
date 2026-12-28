@@ -120,6 +120,8 @@ jobs:
         run: node scripts/verify-native.mjs provider_accounts::tests
       - name: Verify Agent installer catalog
         run: node scripts/verify-native.mjs cli_catalog::tests
+      - name: Verify native Agent history sources
+        run: node scripts/verify-native.mjs agent_history::tests
       - name: Verify Agent installation lifecycle
         run: node scripts/verify-native.mjs 'cli_install::'
       - name: Verify Agent installation performance budgets
