@@ -27,6 +27,35 @@
 
 **验证连接**。进入工作台后发送一条短消息，收到答复就可以[做第一个任务](https://lumo.org.cn/docs/guide/first-task)。无法发送时，查看[找不到 Agent 或模型无法回复](https://lumo.org.cn/docs/guide/troubleshooting#agent)。
 
+### 桌面 Agent 与独立 CLI <!-- desktop-agents -->
+
+**Cline 与 Hermes Agent 桌面版**。macOS 上默认配置会先查找已有独立 CLI；没有时，会检查 `~/Applications` 和 `/Applications` 中的 `Cline.app`、`Hermes Agent.app`。兼容的桌面版可直接通过内置 ACP 入口连接，无需另外安装 CLI、Node.js 或 Python。Cline 还会检查 Windows 默认安装目录和 Linux 系统安装入口；这些平台的桌面包仍需对应系统实机验证。客户端放在其他目录时，可在「配置」中指定内置 Agent 的完整路径，保留原 ACP 参数；不要填写 GUI 主程序。
+
+检测显示「桌面版 · 内置 Agent」表示 ACP 初始化通过。Lumo 沿用该 Agent 的本地账号和模型配置；先在客户端或「账号」中完成认证，再发消息验证模型访问。若桌面版仅支持远程服务、缺少内置组件或更新后不兼容，可直接点击「安装独立 CLI」。已配置的自定义命令和参数不会被桌面版自动替换。
+
+部分 Agent 没有原生登录状态查询接口。管理页面会结合已保存的执行记录：使用默认原生账号成功完成对话后，显示「对话已验证」，重新检测或重启后仍能识别已有记录。此标识表示曾在 Lumo 中成功对话；模型发现、未完成任务、自定义 API 或其他账号的对话不会作为默认原生账号的验证依据。当前检测明确返回未登录、不可用或未安装时，优先显示检测结果。
+
+Cline 的 API Key 供应商配置从其 `data/settings/providers.json` 读取。有多个已保存的 API Key 供应商时，模型菜单会分别读取各自的原生模型目录，并显示供应商名称，例如 `deepseek · DeepSeek V4 Pro`。选择模型后使用对应供应商的凭据；密钥仅传给 Agent 子进程，不复制到 Lumo 的 Agent 配置。手动配置的环境变量优先。默认供应商优先跟随明确指定或最近使用的记录；客户端没有写入最近使用记录时，使用唯一最近保存的供应商配置，缺少时间或时间相同则需要明确选择。
+
+在 Cline 中新增或修改供应商后，点击 Lumo 的「重新检测」会清除旧模型缓存；也可在模型菜单中手动刷新。已有会话保存的旧模型选择需要从刷新后的菜单中重新选定带供应商名称的模型，避免模型同名时使用其他供应商的凭据。模型列表由 Cline 提供，模型额度与访问权限仍由供应商决定；没有输出的异常结束会提示检查模型与运行日志。
+
+Cline 可使用 Lumo 中启用的 MCP，支持 stdio、Streamable HTTP 和 SSE。桌面内置 CLI 与独立 CLI 均通过 `--acp` 接入；Lumo 在启动前将当前会话的 MCP 合并到进程专属配置，并使用 Cline 本地会话后端，避免已有 Cline Hub 忽略新配置。原生 MCP 配置保留，同名服务以 Lumo 当前配置为准，原文件不被改写。配置变更在下一轮重新建立连接时生效，连接退出后删除临时文件；原生 MCP 设置变化也会使空闲连接失效。MCP 调用继续遵循 Lumo 的工具审批设置。
+
+停止 ACP 任务时，Lumo 会先向 Agent 发送取消通知，短暂等待后台任务结束后再关闭连接。若 Hermes 仍报告上一轮任务忙碌，界面会提示在 Hermes 中确认任务已停止，或新建会话。
+
+**Kimi 聊天桌面版**。macOS 上可直接识别 `~/Applications/Kimi.app` 和 `/Applications/Kimi.app`，复用安装包自带的本地 Agent 与现有登录，无需额外安装 Kimi Code CLI 或 Node.js。请先在 Kimi 中登录并打开一次本地 Agent，然后在 Lumo 点击「重新检测」并刷新模型。模型菜单读取 Kimi 自己的配置，支持文本对话、思考深度、原生续聊、取消和工具操作的逐次权限确认。Lumo 的会话状态独立保存，不会接管 Kimi 应用中正在进行的对话；账号切换请在 Kimi 中完成，随后重新检测。当前已验证 Kimi 3.2.35；此聊天连接不支持自定义 MCP 服务器。若当前会话包含自定义 MCP，Lumo 会提示切换到 Kimi Code。普通文本、Skill 和 Kimi 原生工具仍可使用。
+
+**Kimi Code**。Kimi Code 是独立于 Kimi 聊天版的开发者 Agent。Lumo 会优先使用本机已有的官方 `kimi` CLI（包括 `~/.kimi-code/bin/kimi`），通过 `kimi acp` 连接；没有时可在「安装管理」中安装官方 Kimi Code CLI，支持官方安装脚本、npm 隔离安装和 Homebrew。Kimi Code 的 ACP 声明支持 MCP，Lumo 会传入 stdio、HTTP/SSE MCP，并继续提供 Skill 的显式选择和目录发现。首次使用需要在 Kimi Code 中完成登录；未登录时会显示认证提示，不会误报为 MCP 配置失败。
+
+**Pi Roam**。官方桌面版使用单独的「Pi Roam」连接，与「Pi (ACP)」分别显示。macOS 上会检测 `~/Applications/Pi Roam.app` 和 `/Applications/Pi Roam.app`；也可使用 PATH 中的官方 `pi-roam` CLI，Lumo 会从 `paths --json` 定位其 Node 与原生本地服务，无需安装 `pi-acp`。先打开 Pi Roam，在其中配置模型并保持默认本地服务运行，再回到 Lumo 重新检测和刷新模型。当前支持 Pi Roam 1.10.x 和 1.12.x 的默认本地实例，已验证版本为 1.10.0 和 1.12.0。
+
+Lumo 读取 Pi Roam 原生模型目录及默认选择，首次发送文本时在所选工作目录创建独立的私有会话，支持原生工具状态、停止和重启连接后的历史续聊。模型凭据留在 Pi Roam 中；Lumo 关闭连接会注销自身临时登录，不会退出 Pi Roam 桌面端或停止共享后台。工具权限和原生交互继续由 Pi Roam 管理，需要确认时请在 Pi Roam 中处理。Lumo 会把当前会话的 MCP 注册到该私有会话，支持 stdio、Streamable HTTP 和旧服务的 SSE 转接；每次 MCP 工具调用先经过 Lumo 的逐次权限确认。临时 MCP 连接和 Pi 原生 MCP 对象随 Lumo 连接关闭清理，不修改用户全局 MCP 配置。已保存的 Pi (ACP) 和自定义连接不会被替换。
+
+**Pi (ACP)、oh-my-pi 与独立 Kimi Code**。Pi (ACP) 需要独立的 `pi-acp` 适配器及 Pi CLI。默认 `pi-acp` 入口会通过 Pi 官方扩展注册当前会话的 MCP，并把工具确认转成 ACP 权限请求；Pi 的全局 `mcp.json` 与登录文件不被修改。oh-my-pi 使用官方独立 `omp` 程序的 `acp` 子命令，无需 Bun。独立 Kimi Code CLI 使用 `kimi acp`，支持识别官方安装目录 `~/.kimi-code/bin`，已有独立 CLI 时仍优先使用。Kimi Code 桌面应用与 Kimi 聊天版使用不同后台和登录目录。
+
+首次设置的 Agent 列表和执行工具下拉菜单会列出已发现的桌面安装。Pi Roam、缺少本地 Agent 的旧版 Kimi 等没有兼容入口的安装显示「已找到桌面版 · 需要连接组件」和具体说明；补齐组件前不能开始任务，也不会触发模型发现。支持独立 CLI 的 Agent 可从管理页面安装独立 CLI 或手动配置兼容入口；Pi Roam 请按提示打开官方桌面版并启动本地服务。
+
+不同工具和系统提供的安装方式不同。缺少依赖时界面会说明原因；安装 CLI 与登录账号是两个步骤，安装完成后按提示检查登录状态。已在其他终端安装的 CLI 可以重新检测，无需重复安装。
 ### 调整语言与外观 <!-- appearance -->
 
 打开桌面端「设置 → 通用」。在「界面语言」中选择简体中文、English 或跟随系统，在「外观」中选择亮色、暗色或跟随系统。切换界面语言会保留原来的会话内容。
