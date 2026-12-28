@@ -542,54 +542,7 @@
           "systems": ["macos", "windows", "linux"],
           "architectures": ["aarch64", "x86_64"],
           "packages": ["@moonshot-ai/kimi-code"],
-          "node": "22.19"
-        },
-        {
-          "id": "official-installer",
-          "kind": "vendor-script",
-          "label": "官方独立二进制（隔离安装）",
-          "systems": ["macos", "windows", "linux"],
-          "architectures": ["aarch64", "x86_64"],
-          "urls": {
-            "macos": "https://code.kimi.com/kimi-code/install.sh",
-            "linux": "https://code.kimi.com/kimi-code/install.sh",
-            "windows": "https://code.kimi.com/kimi-code/install.ps1"
-          },
-          "vendorInstall": {
-            "binDirectory": "bin",
-            "environment": {
-              "KIMI_INSTALL_DIR": "{installDir}",
-              "KIMI_CODE_HOME": "{installDir}",
-              "KIMI_NO_MODIFY_PATH": "1"
-            }
-          },
-          "notice": "使用官方独立目录参数，不修改用户 PATH、既有 Kimi 命令或账号配置。"
-        },
-        {
-          "id": "homebrew",
-          "kind": "homebrew",
-          "label": "Homebrew",
-          "systems": ["macos"],
-          "architectures": ["aarch64", "x86_64"],
-          "formula": "kimi-code",
-          "cask": false
-        }
-      ]
-    },
-    {
-      "id": "kimi-code",
-      "name": "Kimi Code",
-      "documentation": "https://github.com/MoonshotAI/kimi-code",
-      "bins": ["kimi"],
-      "methods": [
-        {
-          "id": "managed-npm",
-          "kind": "node-package",
-          "label": "Lumo 隔离安装",
-          "systems": ["macos", "windows", "linux"],
-          "architectures": ["aarch64", "x86_64"],
-          "packages": ["@moonshot-ai/kimi-code"],
-          "node": "22.19"
+          "node": "24.15.0"
         },
         {
           "id": "official-installer",
