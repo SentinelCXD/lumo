@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(unix)]
+#[path = "desktop_agents/cline_paths.rs"]
+mod cline_paths;
+
 
 #[cfg(unix)]
 #[tokio::test]

@@ -4,10 +4,18 @@ import json
 import os
 import sys
 
-assert sys.argv[1:] == ["--acp"]
+args = sys.argv[1:]
+assert args == ["--acp"] or (len(args) == 3 and args[:2] == ["--acp", "--data-dir"])
 provider = os.environ["CLINE_PROVIDER"]
 key = os.environ["CLINE_API_KEY"]
-assert key == provider + "-fixture-key"
+model = "shared-model"
+if len(args) == 3:
+    with open(os.path.join(args[2], "settings", "providers.json")) as file:
+        settings = json.load(file)["providers"][provider]["settings"]
+    assert key == settings["apiKey"], "credentials must come from the child's configuration directory"
+    model = settings["model"]
+else:
+    assert key == provider + "-fixture-key"
 
 def send(value):
     print(json.dumps(value), flush=True)
@@ -20,15 +28,15 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
     elif method in ("session/new", "session/load"):
         result = {"sessionId": "cline-fixture", "models": {
-            "currentModelId": "shared-model", "availableModels": [{"modelId": "shared-model", "name": "Shared Model"}]
+            "currentModelId": model, "availableModels": [{"modelId": model, "name": "Shared Model"}]
         }}
     elif method in ("session/set_model", "session/set_config_option"):
-        model = request["params"].get("modelId", request["params"].get("value"))
-        assert model == "shared-model", "provider-qualified ids must be unwrapped before reaching Cline"
+        selected = request["params"].get("modelId", request["params"].get("value"))
+        assert selected == model, "provider-qualified ids must be unwrapped before reaching Cline"
     elif method == "session/prompt":
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "cline-fixture", "update": {"sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": "PROVIDER=" + provider + ";KEY=" + key}}
+                "content": {"type": "text", "text": "PROVIDER=" + provider + ";KEY=" + key + ";MODEL=" + model}}
         }})
         result = {"stopReason": "end_turn"}
     if "id" in request:

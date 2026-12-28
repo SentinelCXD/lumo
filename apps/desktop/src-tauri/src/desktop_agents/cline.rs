@@ -3,11 +3,18 @@
 //! RunRequest (both may be persisted). Cline continues to own its config files.
 use crate::types::Agent;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-pub(crate) fn settings_path(agent: &Agent) -> Result<PathBuf, String> {
-    settings_file(agent, "CLINE_PROVIDER_SETTINGS_PATH", "providers.json")
+pub(crate) fn settings_path(agent: &Agent, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    let path = settings_file(agent, "CLINE_PROVIDER_SETTINGS_PATH", "providers.json")?;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    // Match Command::current_dir, including when the launch directory is relative.
+    std::path::absolute(cwd.unwrap_or_else(|| Path::new(".")))
+        .map(|cwd| cwd.join(path))
+        .map_err(|_| "无法解析 Cline 配置目录，请检查 Agent 启动目录。".into())
 }
 
 pub(crate) fn mcp_settings_path(agent: &Agent) -> Result<PathBuf, String> {
@@ -81,8 +88,8 @@ fn supported(agent: &Agent) -> bool {
     true
 }
 
-fn read_settings(agent: &Agent) -> Result<Value, String> {
-    let path = settings_path(agent)?;
+fn read_settings(agent: &Agent, cwd: Option<&Path>) -> Result<Value, String> {
+    let path = settings_path(agent, cwd)?;
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
@@ -132,14 +139,14 @@ pub(crate) struct Catalog {
     pub default: Option<String>,
 }
 
-pub(crate) fn catalog(agent: &Agent) -> Result<Option<Catalog>, String> {
+pub(crate) fn catalog(agent: &Agent, cwd: Option<&Path>) -> Result<Option<Catalog>, String> {
     if !supported(agent)
         || variable(agent, "CLINE_PROVIDER").is_some()
         || variable(agent, "CLINE_API_KEY").is_some()
     {
         return Ok(None);
     }
-    let saved = read_settings(agent)?;
+    let saved = read_settings(agent, cwd)?;
     let providers: Vec<_> = saved["providers"]
         .as_object()
         .into_iter()
@@ -185,7 +192,7 @@ pub(crate) fn configure(
         }
         return Ok(vec![key]);
     }
-    let saved = read_settings(agent)?;
+    let saved = read_settings(agent, command.as_std().get_current_dir())?;
     let Some(providers) = saved["providers"].as_object() else {
         return Ok(vec![]);
     };

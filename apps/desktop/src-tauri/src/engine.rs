@@ -583,7 +583,9 @@ pub async fn discover_models(
     state_root: Option<String>,
     reasoning_model: Option<String>,
 ) -> Result<Vec<Value>, String> {
-    if let Some(catalog) = crate::desktop_agents::cline::catalog(&agent)? {
+    if let Some(catalog) =
+        crate::desktop_agents::cline::catalog(&agent, Some(std::path::Path::new(&cwd)))?
+    {
         return cline::discover(agent, cwd, path, state_root, reasoning_model, catalog).await;
     }
     discover_models_single(agent, cwd, path, state_root, reasoning_model).await

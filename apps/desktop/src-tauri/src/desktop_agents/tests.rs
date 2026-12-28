@@ -260,7 +260,7 @@ fn cline_syncs_multiple_saved_providers_and_routes_qualified_models_to_their_own
         "CLINE_PROVIDER_SETTINGS_PATH".into(),
         file.to_str().unwrap().into(),
     );
-    let catalog = super::cline::catalog(&a).unwrap().unwrap();
+    let catalog = super::cline::catalog(&a, None).unwrap().unwrap();
     assert_eq!(catalog.providers, ["deepseek", "gemini"]);
     assert_eq!(catalog.default.as_deref(), Some("deepseek"));
     for (model, provider, key) in [
@@ -281,7 +281,7 @@ fn cline_syncs_multiple_saved_providers_and_routes_qualified_models_to_their_own
         );
     }
     a.env.insert("CLINE_PROVIDER".into(), "gemini".into());
-    assert!(super::cline::catalog(&a).unwrap().is_none());
+    assert!(super::cline::catalog(&a, None).unwrap().is_none());
     assert!(configure(
         &mut tokio::process::Command::new("cline"),
         &a,
@@ -300,11 +300,78 @@ fn cline_does_not_guess_a_default_when_another_provider_has_no_saved_timestamp()
         "dated":{"settings":{"apiKey":"fixture-dated-key"},"updatedAt":"2026-12-26T04:35:46Z"},
         "undated":{"settings":{"apiKey":"fixture-undated-key"}}
     }}).to_string()).unwrap();
-    let catalog = cline::catalog(&a).unwrap().unwrap();
+    let catalog = cline::catalog(&a, None).unwrap().unwrap();
     assert!(catalog.default.is_none());
     let mut command = tokio::process::Command::new("cline");
     assert!(configure(&mut command, &a, None).unwrap().is_empty());
     assert_eq!(command.as_std().get_envs().count(), 0);
+}
+
+#[test]
+fn cline_relative_settings_sources_use_the_launch_directory() {
+    let task = std::env::temp_dir().join("lumo-cline-relative-task");
+    let host = std::env::current_dir().unwrap();
+    for (args, variable, relative) in [
+        (
+            vec!["--data-dir", "relative"],
+            None,
+            "relative/settings/providers.json",
+        ),
+        (
+            vec!["--data-dir=relative"],
+            None,
+            "relative/settings/providers.json",
+        ),
+        (
+            vec!["--config", "relative"],
+            None,
+            "relative/data/settings/providers.json",
+        ),
+        (
+            vec!["--config=relative"],
+            None,
+            "relative/data/settings/providers.json",
+        ),
+        (
+            vec![],
+            Some("CLINE_DATA_DIR"),
+            "relative/settings/providers.json",
+        ),
+        (
+            vec![],
+            Some("CLINE_DIR"),
+            "relative/data/settings/providers.json",
+        ),
+        (vec![], Some("CLINE_PROVIDER_SETTINGS_PATH"), "relative"),
+    ] {
+        let mut a = agent("cline");
+        for key in [
+            "CLINE_DATA_DIR",
+            "CLINE_DIR",
+            "CLINE_PROVIDER_SETTINGS_PATH",
+        ] {
+            a.env.insert(key.into(), String::new());
+        }
+        a.args.extend(args.into_iter().map(str::to_owned));
+        if let Some(key) = variable {
+            a.env.insert(key.into(), "relative".into());
+        }
+        assert_eq!(
+            cline::settings_path(&a, Some(&task)).unwrap(),
+            task.join(relative)
+        );
+        assert_eq!(cline::settings_path(&a, None).unwrap(), host.join(relative));
+        assert_eq!(
+            cline::settings_path(&a, Some(std::path::Path::new("task"))).unwrap(),
+            host.join("task").join(relative)
+        );
+        let absolute = task.join("explicit-providers.json");
+        a.env.insert(
+            "CLINE_PROVIDER_SETTINGS_PATH".into(),
+            absolute.to_string_lossy().into_owned(),
+        );
+        assert_eq!(cline::settings_path(&a, Some(&host)).unwrap(), absolute);
+    }
 }
 
 /// Opt-in check against installed vendor apps; no model request or real credentials.

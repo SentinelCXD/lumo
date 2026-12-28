@@ -111,14 +111,14 @@ fn native_paths_follow_explicit_cli_options_and_malformed_settings_fail_closed()
         "--config".into(),
         root.path().join("custom").to_string_lossy().into_owned(),
     ]);
-    assert!(super::super::cline::settings_path(&req.agent)
+    assert!(super::super::cline::settings_path(&req.agent, None)
         .unwrap()
         .ends_with("custom/data/settings/providers.json"));
     req.agent.args.push(format!(
         "--data-dir={}",
         root.path().join("data-override").display()
     ));
-    assert!(super::super::cline::settings_path(&req.agent)
+    assert!(super::super::cline::settings_path(&req.agent, None)
         .unwrap()
         .ends_with("data-override/settings/providers.json"));
     let source = root.path().join("explicit.json");

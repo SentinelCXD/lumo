@@ -259,7 +259,11 @@ pub(super) async fn apply(p: &Process, session: &str, state: &mut Value) -> Resu
             .native_model
             .as_deref()
             .is_some_and(|model| crate::desktop_agents::cline::split_model(model).is_none())
-        && crate::desktop_agents::cline::catalog(&request.agent)?.is_some()
+        && crate::desktop_agents::cline::catalog(
+            &request.agent,
+            Some(std::path::Path::new(&request.cwd)),
+        )?
+        .is_some()
     {
         return Err("Cline 已配置多个供应商，请刷新模型列表并重新选择带供应商名称的模型。".into());
     }
