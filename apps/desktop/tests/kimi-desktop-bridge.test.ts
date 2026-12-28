@@ -4,7 +4,11 @@ import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { Frames, KimiBridge } from "../src-tauri/src/desktop_agents/scripts/kimi-bridge.mjs";
+import {
+  Frames,
+  KimiBridge,
+  writeAcp,
+} from "../src-tauri/src/desktop_agents/scripts/kimi-bridge.mjs";
 
 type Packet = { id?: string | number; method?: string; params?: Record<string, any>; result?: any };
 const frame = (packet: Packet) => {
@@ -32,7 +36,9 @@ it("decodes split UTF-8 frames and multiple native RPC packets", () => {
   expect(() => new Frames(() => {}).push(Buffer.alloc(4097, 65))).toThrow();
 });
 
-async function fixture() {
+async function fixture(
+  credentials: Record<string, string | string[]> = { apiKey: "fixture-private-key" },
+) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "lumo-kimi-test-")));
   cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
   const resources = root + "/resources",
@@ -41,14 +47,17 @@ async function fixture() {
   await fs.mkdir(resources + "/daimon-bundle", { recursive: true });
   await fs.writeFile(resources + "/daimon-bundle/bundle.json", '{"version":"1.0.24"}');
   const source = JSON.stringify({
-    credentials: { kimiCode: { apiKey: "fixture-private-key" } },
+    credentials: { kimiCode: credentials },
     model: { current: "fast", thinkingLevel: "high" },
     agents: { defaults: {} },
   });
   await fs.writeFile(configPath, source);
   const output: Packet[] = [],
+    lines: string[] = [],
     requests: Packet[] = [],
     children: any[] = [];
+  const stdout = new PassThrough();
+  stdout.on("data", (chunk: Buffer) => lines.push(chunk.toString()));
   let turn = 0;
   let onSend = (
     _notify: (method: string, params: Record<string, any>) => void,
@@ -126,7 +135,10 @@ async function fixture() {
       configPath,
       stateRoot,
       spawnNative,
-      output: (packet: Packet) => output.push(packet),
+      output: (packet: Packet) => {
+        output.push(packet);
+        writeAcp(packet, stdout);
+      },
     });
     cleanups.push(() => bridge.close());
     return bridge;
@@ -154,6 +166,7 @@ async function fixture() {
     bridge,
     session,
     output,
+    lines,
     requests,
     children,
     make,
@@ -218,6 +231,110 @@ it("buffers notifications preceding send's reply, filters other turns and emits 
   expect(texts).toBe("你好，<REDACTED>");
   expect(JSON.stringify(f.output)).not.toContain("fixture-private-key");
   expect(JSON.stringify(f.output)).not.toContain("private other conversation");
+});
+
+it("masks escaped credentials in ACP text, tools, approvals and errors before writing JSON lines", async () => {
+  const apiKey = 'fixture-"quoted"\\path\nline\tprivate';
+  const token = `${apiKey}-longer`;
+  const password = 'p"\\\t';
+  const f = await fixture({ apiKey, token, passwords: [password, "2.0"] });
+  const safe = '保留 "quotes"、\\ 和换行\n';
+  f.onSend(() => {
+    f.emit("conversations.message.snapshot", {
+      message: {
+        id: "assistant",
+        role: "assistant",
+        parts: [
+          { kind: "text", text: safe + token + "!" },
+          { kind: "reasoning", text: `thinking: ${apiKey}!` },
+          {
+            kind: "tool-call",
+            toolCallId: "tool-1",
+            toolName: "Shell",
+            args: JSON.stringify({ command: `echo ${apiKey}` }),
+          },
+          {
+            kind: "tool-result",
+            toolCallId: "tool-1",
+            output: {
+              logs: [safe, { text: `${apiKey} / ${token}` }, password],
+              [apiKey]: { id: "2.0", method: token },
+              ok: false,
+              code: 7,
+              data: null,
+            },
+            isError: true,
+          },
+        ],
+      },
+    });
+    f.emit("interaction.pending", {
+      interaction: {
+        id: "approval",
+        kind: "tool-approval",
+        turn: { conversationKey: f.bridge.conversationKey },
+        payload: { message: `approve ${token}`, args: [apiKey] },
+      },
+    });
+    f.emit("conversations.message.error", { error: { message: safe + token } });
+  });
+  await f.bridge.dispatch({
+    id: 42,
+    method: "session/prompt",
+    params: { sessionId: f.session.sessionId, prompt: [{ type: "text", text: "test" }] },
+  });
+
+  const wire = f.lines.join("");
+  expect(wire).not.toContain("fixture-");
+  expect(wire).not.toContain("-longer");
+  const packets = wire
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(packets).toEqual(f.output);
+  expect(packets.every((packet) => packet.jsonrpc === "2.0")).toBe(true);
+  expect(
+    packets.map((packet) => packet.params?.update || packet.params?.toolCall || packet),
+  ).toMatchObject([
+    { sessionUpdate: "agent_message_chunk", content: { text: `${safe}<REDACTED>!` } },
+    { sessionUpdate: "agent_thought_chunk", content: { text: "thinking: <REDACTED>!" } },
+    { sessionUpdate: "tool_call", rawInput: '{"command":"echo <REDACTED>"}' },
+    {
+      sessionUpdate: "tool_call_update",
+      status: "failed",
+      rawOutput: {
+        logs: [safe, { text: "<REDACTED> / <REDACTED>" }, "<REDACTED>"],
+        "<REDACTED>": { id: "<REDACTED>", method: "<REDACTED>" },
+        ok: false,
+        code: 7,
+        data: null,
+      },
+    },
+    { title: "approve <REDACTED>", rawInput: { args: ["<REDACTED>"] } },
+    { id: 42, error: { code: -32000, message: `${safe}<REDACTED>` } },
+  ]);
+});
+
+it("holds possible credential prefixes across native snapshots without dropping safe text", async () => {
+  const apiKey = 'fixture-"secret"\\tail';
+  const f = await fixture({ apiKey });
+  f.onSend(() => {
+    for (const suffix of ["fi", "fixture-", apiKey, `${apiKey} final fi`]) {
+      f.emit("conversations.message.snapshot", {
+        message: {
+          id: "assistant",
+          role: "assistant",
+          parts: [{ kind: "text", text: `safe: ${suffix}` }],
+        },
+      });
+    }
+    f.complete(`safe: ${apiKey} final fi`);
+  });
+  await f.prompt();
+  expect(f.output.map((packet) => packet.params!.update.content.text).join("")).toBe(
+    "safe: <REDACTED> final fi",
+  );
+  expect(f.lines.join("")).not.toContain("fixture-");
 });
 
 it("maps native tool calls and tool results to the same ACP tool", async () => {

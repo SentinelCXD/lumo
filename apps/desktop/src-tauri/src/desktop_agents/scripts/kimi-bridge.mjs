@@ -108,16 +108,70 @@ export class NativeControl {
   }
 }
 
+export function writeAcp(packet, stream = process.stdout) {
+  stream.write(JSON.stringify(packet) + "\n");
+}
+
+// These are ACP protocol tags and correlation IDs supplied by Lumo or the
+// bridge. Identically named fields inside native tool data are untrusted.
+const ACP_FIELDS = new Set([
+  "jsonrpc",
+  "method",
+  "id",
+  "sessionId",
+  "sessionUpdate",
+  "stopReason",
+  "status",
+  "optionId",
+  "category",
+  "kind",
+  "type",
+]);
+
 export class KimiBridge {
-  constructor({ resources, configPath, stateRoot, output, spawnNative = spawn }) {
+  constructor({ resources, configPath, stateRoot, output = writeAcp, spawnNative = spawn }) {
     Object.assign(this, { resources, configPath, stateRoot, spawnNative });
-    this.output = (packet) => output(JSON.parse(this.redact(JSON.stringify(packet))));
+    this.output = (packet) => output(this.redactPacket(packet));
     this.clientRequests = new Map();
     this.clientSequence = 0;
     this.secretValues = [];
   }
   redact(text) {
     return this.secretValues.reduce((s, value) => s.split(value).join("<REDACTED>"), String(text));
+  }
+  // Match native strings before the ACP writer escapes quotes, backslashes and control
+  // characters. Copy nested tool and approval data without changing native state.
+  redactPacket(value, toolData = false) {
+    if (typeof value === "string") return this.redact(value);
+    if (Array.isArray(value)) return value.map((item) => this.redactPacket(item, toolData));
+    if (value && typeof value === "object")
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => {
+          if (!toolData && ACP_FIELDS.has(key)) return [key, item];
+          return [
+            toolData ? this.redact(key) : key,
+            this.redactPacket(item, toolData || key === "rawInput" || key === "rawOutput"),
+          ];
+        }),
+      );
+    return value;
+  }
+  // Snapshots are cumulative. Keep only a possible credential prefix for the
+  // next snapshot; never split an already complete match between ACP chunks.
+  readyLength(text) {
+    if (!this.secretValues.length) return text.length;
+    let i = 0;
+    while (i < text.length) {
+      const match = this.secretValues.find(
+        (value) =>
+          text.startsWith(value, i) ||
+          (i + value.length > text.length && value.startsWith(text.slice(i))),
+      );
+      if (!match) i++;
+      else if (i + match.length > text.length) break;
+      else i += match.length;
+    }
+    return i;
   }
   async readConfig() {
     let source;
@@ -126,17 +180,23 @@ export class KimiBridge {
     } catch {
       throw new Error("请先在 Kimi 聊天桌面版中登录，并打开一次本地 Agent，再重新检测。");
     }
-    const collect = (value, key = "") => {
+    const secrets = new Set(this.secretValues);
+    const collect = (value, key = "", inCredentials = false) => {
       if (
         typeof value === "string" &&
         /key|token|secret|password|cookie|authorization/i.test(key) &&
-        value.length > 5
-      )
-        this.secretValues.push(value);
-      else if (value && typeof value === "object")
-        for (const [k, v] of Object.entries(value)) collect(v, k);
+        value.length > (inCredentials ? 0 : 5)
+      ) {
+        secrets.add(value);
+        // Native tool arguments can themselves be JSON embedded in a string.
+        secrets.add(JSON.stringify(value).slice(1, -1));
+      } else if (value && typeof value === "object")
+        for (const [k, v] of Object.entries(value))
+          collect(v, Array.isArray(value) ? key : k, inCredentials || k === "credentials");
     };
     collect(source);
+    // A shorter credential may be a prefix of another one.
+    this.secretValues = [...secrets].sort((a, b) => b.length - a.length);
     return source;
   }
   async boot(share, cwd, persistent = false) {
@@ -382,7 +442,7 @@ export class KimiBridge {
     const text = params.prompt.map((part) => part.text).join("\n");
     if (!text.trim()) throw new Error("请输入消息");
     const result = new Promise((resolve, reject) => {
-      this.active = { resolve, reject, parts: new Map(), pending: [] };
+      this.active = { resolve, reject, parts: new Map(), tails: new Map(), pending: [] };
     });
     // Install the listener before send: native notifications can precede its reply.
     const active = this.active;
@@ -409,6 +469,9 @@ export class KimiBridge {
       method: "session/update",
       params: { sessionId: this.sessionId, update },
     });
+  }
+  textChunk(sessionUpdate, text) {
+    if (text) this.update({ sessionUpdate, content: { type: "text", text } });
   }
   notification(packet) {
     const active = this.active,
@@ -440,14 +503,12 @@ export class KimiBridge {
           if (part.kind === "text" || part.kind === "reasoning") {
             const previous = active.parts.get(key) || "";
             if (typeof part.text === "string" && part.text.startsWith(previous)) {
-              const text = part.text.slice(previous.length);
+              const channel = part.kind === "text" ? "agent_message_chunk" : "agent_thought_chunk";
+              const text = (active.tails.get(channel) || "") + part.text.slice(previous.length);
               active.parts.set(key, part.text);
-              if (text)
-                this.update({
-                  sessionUpdate:
-                    part.kind === "text" ? "agent_message_chunk" : "agent_thought_chunk",
-                  content: { type: "text", text },
-                });
+              const end = this.readyLength(text);
+              this.textChunk(channel, text.slice(0, end));
+              active.tails.set(channel, text.slice(end));
             }
           } else if (part.kind === "tool-call" || part.kind === "tool-result") {
             const toolKey = `tool:${part.toolCallId}`;
@@ -467,7 +528,10 @@ export class KimiBridge {
             }
           }
         }
-      if (packet.method === "conversations.message.complete") this.finish(null, "end_turn");
+      if (packet.method === "conversations.message.complete") {
+        for (const [channel, tail] of active.tails) this.textChunk(channel, tail);
+        this.finish(null, "end_turn");
+      }
     } else if (packet.method === "conversations.message.error")
       this.finish(new Error(p.error?.message || "Kimi 模型请求失败"));
     else if (packet.method === "conversations.message.cancelled") this.finish(null, "cancelled");
@@ -600,7 +664,7 @@ export class KimiBridge {
           id: packet.id,
           error: {
             code: error.mcpServer ? -32001 : -32000,
-            message: this.redact(error.message),
+            message: error.message,
             ...(error.mcpServer ? { data: { mcpServer: error.mcpServer } } : {}),
           },
         });
@@ -615,7 +679,6 @@ if (process.argv[1] === "--lumo-kimi") {
     resources,
     configPath,
     stateRoot,
-    output: (packet) => process.stdout.write(JSON.stringify(packet) + "\n"),
   });
   let closing;
   const close = () => (closing ||= bridge.close().finally(() => process.exit(0)));
