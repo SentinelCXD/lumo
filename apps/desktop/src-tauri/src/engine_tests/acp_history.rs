@@ -7,14 +7,15 @@ async fn stopping_acp_cancels_the_daemon_work_before_terminating_its_viewer() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent.py");
     let request: RunRequest = serde_json::from_value(json!({
         "runId":"acp-owner-cancel","sessionId":"owner-cancel","cwd":temp.path(),"prompt":"wait for stop",
-        "agent":{"id":"hermes","name":"Hermes","protocol":"acp","command":"python3",
+        "agent":{"id":"hermes","name":"Hermes","protocol":"acp","command":if cfg!(windows) {"python"} else {"python3"},
             "args":[fixture,"acp","acp-owner-cancel"],"env":{"LUMO_QA_OWNER_STATE":state}}
     })).unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
     let p = launch_with_sink(
         request,
         None,
         std::env::var("PATH").unwrap(),
-        Arc::new(|_| {}),
+        Arc::new(move |event| { let _ = tx.send(event); }),
     )
     .await
     .unwrap();
@@ -26,7 +27,13 @@ async fn stopping_acp_cancels_the_daemon_work_before_terminating_its_viewer() {
     });
     timeout(Duration::from_secs(5), async {
         while std::fs::read_to_string(&state).ok().as_deref() != Some("busy") {
-            tokio::task::yield_now().await;
+            tokio::select! {
+                event = events.recv() => {
+                    let event = event.expect("ACP fixture event stream closed before startup");
+                    assert_ne!(event.kind, "done", "ACP fixture exited before becoming busy: {:?}", event.data);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
     })
     .await
