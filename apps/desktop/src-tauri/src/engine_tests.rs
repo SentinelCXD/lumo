@@ -1,6 +1,8 @@
 use super::*;
 use crate::model_selection::codex_default_model;
 use tokio::sync::mpsc;
+#[path = "engine_tests/kimi_chat.rs"]
+mod kimi_chat;
 #[path = "engine_tests/kimi_code.rs"]
 mod kimi_code;
 #[path = "engine_tests/a2a_stream.rs"]

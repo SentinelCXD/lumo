@@ -122,13 +122,15 @@ export const AGENTS: Agent[] = [
     env: {},
     color: "#767676",
     description:
-      id === "kimi-code"
-        ? "Kimi Code · MCP 与 Skill"
-        : protocol === "zcode"
-          ? "ZCode Protocol v1"
-          : protocol === "claude"
-            ? "Claude stream-json"
-            : "Agent Client Protocol",
+      id === "kimi"
+        ? "Kimi 聊天版 · 不支持自定义 MCP，请使用 Kimi Code"
+        : id === "kimi-code"
+          ? "Kimi Code · MCP 与 Skill"
+          : protocol === "zcode"
+            ? "ZCode Protocol v1"
+            : protocol === "claude"
+              ? "Claude stream-json"
+              : "Agent Client Protocol",
   })),
 ];
 export const initial: Snapshot = {

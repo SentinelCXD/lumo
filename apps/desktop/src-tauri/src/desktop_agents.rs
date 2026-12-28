@@ -4,6 +4,8 @@ use crate::types::Agent;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+pub(crate) mod kimi;
+
 pub(crate) fn default_agent(agent: &Agent) -> bool {
     let (command, args): (&str, &[&str]) = match agent.id.as_str() {
         "pi" => ("pi-acp", &[]),
@@ -21,6 +23,9 @@ pub(crate) fn default_agent(agent: &Agent) -> bool {
 }
 
 pub(crate) fn guide(agent: &Agent) -> String {
+    if agent.id == "kimi" {
+        return "请安装并打开 Kimi 聊天桌面版，在其中登录并打开一次本地 Agent。独立 CLI 请在「安装管理」中选择 Kimi Code；同名 kimi CLI 不代表已安装聊天桌面运行时。".into();
+    }
     format!("未找到兼容的本地 Agent 运行时。可在「安装管理」中选择 {} 安装独立 CLI，或在「配置」中指定兼容入口。", agent.name)
 }
 
@@ -46,10 +51,17 @@ fn applications() -> impl Iterator<Item = PathBuf> {
 }
 
 fn candidates(_agent: &Agent) -> Vec<Candidate> {
+    #[cfg(target_os = "macos")]
+    if _agent.id == "kimi" {
+        return applications().map(|applications| kimi::candidate(applications.join("Kimi.app"))).collect();
+    }
     Vec::new()
 }
 
 fn entry(candidate: &Candidate) -> Option<PathBuf> {
+    if candidate.entry == kimi::NODE {
+        return kimi::entry(candidate);
+    }
     let root = dunce::canonicalize(&candidate.root).ok()?;
     let path = root.join(candidate.entry);
     // App updates may remove or replace a bundle. Never follow a private entry
@@ -93,6 +105,9 @@ pub(crate) fn locate(agent: &Agent) -> Result<Option<String>, String> {
 }
 
 fn apply(agent: &mut Agent, command: String) -> Result<(), String> {
+    if agent.id == "kimi" {
+        return kimi::apply(agent, &command);
+    }
     agent.command = command;
     Ok(())
 }
@@ -124,10 +139,23 @@ pub(crate) async fn detect(agent: &Agent, path: &str) -> Value {
         Ok(Some(command)) => command,
         Ok(None) => {
             #[cfg(target_os = "macos")]
-            if agent.id == "kimi-code" && applications().any(|root| root.join("Kimi Code.app/Contents/MacOS/Kimi Code").is_file()) {
-                let mut result = failed(format!("已找到 Kimi Code 桌面版，此安装包没有可独立启动的 ACP 入口。{}", guide(agent)));
-                result["version"] = json!("Kimi Code 桌面版");
-                return result;
+            for (id, app, binary) in [
+                ("kimi", "Kimi", "Kimi"),
+                ("kimi-code", "Kimi Code", "Kimi Code"),
+            ] {
+                if agent.id == id
+                    && applications().any(|root| {
+                        root.join(format!("{app}.app/Contents/MacOS/{binary}"))
+                            .is_file()
+                    })
+                {
+                    let mut result = failed(format!(
+                        "已找到 {app} 桌面版，此安装包没有可独立启动的 ACP 入口。{}",
+                        guide(agent)
+                    ));
+                    result["version"] = json!(format!("{app} 桌面版"));
+                    return result;
+                }
             }
             return json!({"id":agent.id,"installed":false,"detail":guide(agent)});
         }
@@ -140,7 +168,7 @@ pub(crate) async fn detect(agent: &Agent, path: &str) -> Value {
     match crate::cli_install::probe::verify_acp(&launch, path).await {
         Ok(version) => json!({
             "id":agent.id,"installed":true,"desktopBundle":true,"path":command,
-            "version":format!("{} 桌面版 · 内置 Agent {version}",agent.name),
+            "version":format!("{} 桌面版 · 内置 Agent {version}",if agent.id == "kimi" { "Kimi 聊天" } else { &agent.name }),
             "readiness":"unknown",
             "detail":"已验证桌面版内置 Agent 的 ACP 入口；沿用其账号与模型配置，首次对话将验证模型访问。也可安装独立 CLI。"
         }),

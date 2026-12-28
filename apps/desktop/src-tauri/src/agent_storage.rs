@@ -140,6 +140,17 @@ pub fn connection_stamp(
         .map(|(_, directory)| directory.clone())
         .collect::<Vec<_>>();
     if agent.instance_id.is_none() {
+        if let Some(path) = crate::desktop_agents::kimi::config_path(agent) {
+            digest.update(path.to_string_lossy().as_bytes());
+            match fs::read(path) {
+                Ok(bytes) => {
+                    digest.update([1]);
+                    digest.update(bytes);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => digest.update([0]),
+                Err(_) => return Err("无法校验 Kimi 桌面模型配置，请检查访问权限。".into()),
+            }
+        }
         let home = crate::user_home::directory()?;
         let configuration_root = if agent.protocol == "codex" {
             agent
@@ -246,6 +257,7 @@ pub fn connection_stamp(
     }
     for path in std::iter::once(&agent.command).chain(agent.args.iter()) {
         if let Ok(metadata) = fs::metadata(path) {
+            if !metadata.is_file() { continue; }
             digest.update(path);
             digest.update(metadata.len().to_le_bytes());
             if let Ok(time) = metadata.modified().and_then(|time| {
@@ -693,6 +705,23 @@ mod tests {
 #[cfg(test)]
 mod settings_refresh_tests {
     use super::*;
+    #[test]
+    fn kimi_desktop_configuration_invalidates_a_lease_but_session_files_do_not() {
+        let root = crate::data_paths::scratch(&format!("kimi-stamp-{}", uuid::Uuid::new_v4())).unwrap();
+        let config = root.path().join("native.json");
+        let sessions = root.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        fs::write(&config, r#"{"model":"one"}"#).unwrap();
+        let agent = serde_json::from_value(serde_json::json!({
+            "id":"kimi", "name":"Kimi", "protocol":"acp", "command":"node",
+            "args":["--input-type=module","-e","bridge","--","--lumo-kimi",root.path(),config,sessions]
+        })).unwrap();
+        let before = connection_stamp(&agent, &None, root.path()).unwrap();
+        fs::write(sessions.join("transcript"), "a completed turn").unwrap();
+        assert_eq!(before, connection_stamp(&agent, &None, root.path()).unwrap());
+        fs::write(&config, r#"{"model":"two"}"#).unwrap();
+        assert_ne!(before, connection_stamp(&agent, &None, root.path()).unwrap());
+    }
     #[test]
     fn acp_cursor_configuration_and_external_login_changes_invalidate_connection_identity() {
         let root=std::env::temp_dir().join(format!("lumo-cursor-stamp-{}",uuid::Uuid::new_v4()));
