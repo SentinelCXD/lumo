@@ -39,10 +39,37 @@ import {
   setSessionMode,
   setSessionPermission,
   restoreHostSnapshot,
+  refreshAgentDetections,
 } from "../src/lib/store";
+import {
+  cachedModels,
+  discoverModels,
+  invalidateModelCatalogs,
+  modelCacheKey,
+} from "../src/lib/agent-models";
 import { permissionPreference } from "../src/lib/permission-preferences";
+import { agentConnectionStatus } from "../src/lib/agent-detection";
 import { emit, listen } from "@tauri-apps/api/event";
 const seed = useHub.getState();
+it("refreshes native provider model catalogs after re-detecting external Agent configuration", async () => {
+  invalidateModelCatalogs();
+  const agent = seed.agents.find((agent) => agent.id === "cline")!;
+  expect(agent).toBeDefined();
+  useHub.setState({ agents: [agent] });
+  let changed = false;
+  mock.call.mockImplementation(async (command) => {
+    if (command === "detect_agents") return [{ id: "cline", installed: true }];
+    if (command === "discover_agent_models")
+      return [{ id: changed ? "cline/deepseek/model" : "gemini-model", name: "fixture" }];
+    return null;
+  });
+  await discoverModels(agent);
+  expect(cachedModels(modelCacheKey(agent))?.[0].id).toBe("gemini-model");
+  changed = true;
+  await refreshAgentDetections();
+  expect(cachedModels(modelCacheKey(agent))).toBeUndefined();
+  expect((await discoverModels(agent))[0].id).toBe("cline/deepseek/model");
+});
 function emptyReplay(cursor: unknown) {
   return { events: [], nextCursor: cursor, snapshotRequired: false, hasMore: false };
 }
@@ -104,6 +131,29 @@ beforeEach(() => {
   });
 });
 describe("Agent execution lifecycle", () => {
+  it.each(
+    ["hermes", "cline", "kimi", "pi-roam", "pi"].filter((id) =>
+      seed.agents.some((agent) => agent.id === id),
+    ),
+  )("shows %s as conversation-verified after a successful native conversation", async (agentId) => {
+    useHub.setState({
+      sessions: [{ ...session(), agentId }],
+      detections: [
+        {
+          id: agentId,
+          installed: true,
+          readiness: "unknown",
+          detail: "首次对话将验证模型访问。",
+        },
+      ],
+    });
+    await useHub.getState().send("验证这条连接");
+    expect(useHub.getState().sessions[0].status).toBe("completed");
+    const state = useHub.getState();
+    const detection = state.detections.find((item) => item.id === agentId);
+    expect(agentConnectionStatus(agentId, detection, state.sessions).state).toBe("verified");
+    expect(detection?.readiness).toBe("unknown");
+  });
   it("opens one persistent Lumo conversation and keeps forks as ordinary conversations", () => {
     openLumo();
     const first = useHub.getState().sessions.find((item) => item.kind === "lumo")!;

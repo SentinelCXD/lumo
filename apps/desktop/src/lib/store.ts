@@ -21,6 +21,7 @@ import { taskGuidance } from "./task-guidance";
 import { createResourceScanner, mergeScannedResources } from "./resource-scan";
 import { startupPhase } from "./startup";
 import { createAgentDetector, currentAgentDetections } from "./agent-detection";
+import { invalidateModelCatalogs } from "./agent-models";
 import { readNavigation, rememberNavigation, restoreNavigation } from "./navigation-preference";
 import { teamTargets } from "./team-targets";
 import { asksForTeamwork } from "./team-governance";
@@ -79,7 +80,10 @@ const scanResourceRoot = createResourceScanner((cwd) =>
 const agentDetector = createAgentDetector({
   agents: () => useHub.getState().agents,
   probe: (agents) => call<Detection[]>("detect_agents", { agents }),
-  publish: (detections) => useHub.setState({ detections, detectionFailed: false }),
+  publish: (detections) => {
+    invalidateModelCatalogs();
+    useHub.setState({ detections, detectionFailed: false });
+  },
   onFailure: () => useHub.setState({ detectionFailed: true }),
   setDetecting: (detecting) => useHub.setState({ detecting }),
 });
