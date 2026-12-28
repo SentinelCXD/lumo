@@ -58,12 +58,13 @@ impl ProviderAdapter for Acp {
             if init["protocolVersion"] != 1 {
                 return Err("ACP 版本不兼容".into());
             }
-            let mcp = crate::mcp::normalize(
+            let mcp = if crate::desktop_agents::pi_mcp::uses_settings(r) { Vec::new() } else { crate::mcp::normalize(
                 &r.mcp_servers,
                 "acp",
                 Some(&init["agentCapabilities"]["mcpCapabilities"]),
                 |message| p.emit("notice", json!({"message":message})),
-            );
+            )
+            };
             let mut params = json!({"cwd":r.cwd,"mcpServers":mcp});
             let result = if let Some(id) = &p.reused_thread {
                 json!({"sessionId":id})

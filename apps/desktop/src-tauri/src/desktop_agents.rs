@@ -4,6 +4,8 @@ use crate::types::Agent;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+pub(crate) mod pi_mcp;
+
 pub(crate) fn default_agent(agent: &Agent) -> bool {
     let (command, args): (&str, &[&str]) = match agent.id.as_str() {
         "pi" => ("pi-acp", &[]),
