@@ -10,6 +10,10 @@ pub(crate) fn settings_path(agent: &Agent) -> Result<PathBuf, String> {
     settings_file(agent, "CLINE_PROVIDER_SETTINGS_PATH", "providers.json")
 }
 
+pub(crate) fn mcp_settings_path(agent: &Agent) -> Result<PathBuf, String> {
+    settings_file(agent, "CLINE_MCP_SETTINGS_PATH", "cline_mcp_settings.json")
+}
+
 fn settings_file(agent: &Agent, override_key: &str, filename: &str) -> Result<PathBuf, String> {
     if let Some(path) = variable(agent, override_key) {
         return Ok(PathBuf::from(path));

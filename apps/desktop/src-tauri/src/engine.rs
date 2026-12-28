@@ -1112,7 +1112,11 @@ async fn launch_context_mode(
         // continue to be attached to the actual thread through MCP.
         cmd.args(["-c", "web_search=\"disabled\""]);
     }
-    let native_secrets = crate::desktop_agents::configure(&mut cmd, &req.agent, req.native_model.as_deref())?;
+    let mut native_secrets = crate::desktop_agents::configure(&mut cmd, &req.agent, req.native_model.as_deref())?;
+    let cline_mcp = crate::desktop_agents::cline_mcp::configure(&mut cmd, &req)?;
+    if let Some(settings) = &cline_mcp {
+        native_secrets.extend(settings.secrets.iter().cloned());
+    }
     if let Some(profile) = &req.profile {
         let secret = process_key.clone().unwrap_or_default();
         let excluded = req
@@ -1267,6 +1271,7 @@ async fn launch_context_mode(
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
+        drop(cline_mcp);
         drop(scratch);
         drop(generation);
         link.exited.send_replace(true);

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub(crate) mod cline;
+pub(crate) mod cline_mcp;
 pub(crate) use cline::configure;
 pub(crate) use cline::settings_path as cline_settings_path;
 

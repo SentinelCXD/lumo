@@ -143,6 +143,7 @@ pub fn connection_stamp(
         if agent.id == "cline" && agent.protocol == "acp" {
             for path in [
                 crate::desktop_agents::cline_settings_path(agent)?,
+                crate::desktop_agents::cline::mcp_settings_path(agent)?,
             ] {
                 digest.update(path.to_string_lossy().as_bytes());
                 match fs::read(path) {
