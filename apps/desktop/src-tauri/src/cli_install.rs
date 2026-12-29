@@ -17,8 +17,10 @@ use crate::{
     cli_catalog::{installer_id, Catalog, Kind},
     host_store::fingerprint,
     installations::{Begin, Context, Phase, Target, TargetKind},
-    storage, Hub,
+    storage,
 };
+#[cfg(feature = "desktop")]
+use crate::Hub;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1057,7 +1059,7 @@ async fn execute(root: &Path, path: &str, plan: &Plan, context: &Context) -> Res
             winget,
         };
         let file = target.join("current.json");
-        tauri::async_runtime::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             storage::save(
                 &file,
                 &serde_json::to_value(record).map_err(|e| e.to_string())?,
@@ -1081,10 +1083,11 @@ async fn execute(root: &Path, path: &str, plan: &Plan, context: &Context) -> Res
     }
     result
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cli_installations(state: tauri::State<'_, Hub>) -> Result<Vec<Installed>, String> {
     let root = state.file.parent().ok_or("应用目录不存在")?.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mut result = Vec::new();
         for agent in Catalog::bundled()?.agents {
             if let Some(value) = installed(&root, &agent.id)? {
@@ -1098,6 +1101,7 @@ pub async fn cli_installations(state: tauri::State<'_, Hub>) -> Result<Vec<Insta
 }
 /// Presence inventory deliberately resolves files only. Opening installation
 /// management must not log in, probe a model or invalidate live CLI connections.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cli_install_inventory(
     state: tauri::State<'_, Hub>,
@@ -1107,7 +1111,7 @@ pub async fn cli_install_inventory(
     let base = managed_path(&root, &state.path);
     let path = crate::refreshed_agent_path(&base).await;
     let configured = agents.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mut records = vec![];
         let mut discovered = vec![];
         for agent in Catalog::bundled()?.agents {
@@ -1133,6 +1137,7 @@ pub async fn cli_install_inventory(
     .await
     .map_err(|e| e.to_string())?
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cli_install_plan(
     state: tauri::State<'_, Hub>,
@@ -1154,6 +1159,7 @@ pub async fn cli_install_plan(
     )
     .await
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cli_install_execute(
     state: tauri::State<'_, Hub>,

@@ -151,6 +151,22 @@ pub fn connection_stamp(
                 Err(_) => return Err("无法校验 Kimi 桌面模型配置，请检查访问权限。".into()),
             }
         }
+        if agent.id == "cline" && agent.protocol == "acp" {
+            for path in [
+                crate::desktop_agents::cline_settings_path(agent, Some(cwd))?,
+                crate::desktop_agents::cline::mcp_settings_path(agent, Some(cwd))?,
+            ] {
+                digest.update(path.to_string_lossy().as_bytes());
+                match fs::read(path) {
+                    Ok(bytes) => {
+                        digest.update([1]);
+                        digest.update(bytes);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => digest.update([0]),
+                    Err(_) => return Err("无法校验 Cline 配置，请检查配置目录的访问权限。".into()),
+                }
+            }
+        }
         let home = crate::user_home::directory()?;
         let configuration_root = if agent.protocol == "codex" {
             agent

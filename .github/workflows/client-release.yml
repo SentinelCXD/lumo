@@ -26,7 +26,7 @@ on:
         type: string
         default: ""
       artifact_run_id:
-        description: Reuse four successful platform builds from a completed release run
+        description: Reuse successful platform builds from a completed release run
         type: string
         default: ""
 
@@ -49,6 +49,7 @@ jobs:
       tooling_sha: ${{ steps.plan.outputs.tooling_sha }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      beta: ${{ steps.plan.outputs.beta }}
       release_branch: ${{ steps.plan.outputs.release_branch }}
       mode: ${{ steps.plan.outputs.mode }}
       source: ${{ steps.plan.outputs.source }}
@@ -230,11 +231,17 @@ jobs:
           - platform: windows-x64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - platform: android
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
-    # A cold aarch64 cross-build on the Intel runner can exceed one hour.
-    timeout-minutes: ${{ matrix.platform == 'mac-arm64' && 100 || 60 }}
+    # Cold Linux jobs compile both the standalone and desktop variants.
+    timeout-minutes: ${{ (matrix.platform == 'mac-arm64' || startsWith(matrix.platform, 'linux-')) && 100 || 60 }}
     env:
       CARGO_INCREMENTAL: "0"
       GRADLE_USER_HOME: ${{ github.workspace }}/.tools/gradle
@@ -276,6 +283,14 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
         if: github.event_name != 'schedule' || (matrix.target != '' && steps.rust-cache.outputs.cache-hit != 'true')
+      - name: Install Linux packaging dependencies
+        if: startsWith(matrix.platform, 'linux-') && (github.event_name != 'schedule' || steps.rust-cache.outputs.cache-hit != 'true')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev file \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libfuse2t64 patchelf squashfs-tools xvfb xauth x11-utils dbus-daemon
       - uses: actions/setup-java@v5
         if: github.event_name != 'schedule' && matrix.platform == 'android'
         with:
@@ -318,7 +333,7 @@ jobs:
             export LUMO_MACOS_CHECK_BUILD=1
             export LUMO_RELEASE_CHECK=1
             export LUMO_PUBLIC_ORIGIN="${LUMO_PUBLIC_ORIGIN:-https://lumo.example.com}"
-            if [[ "$PLATFORM" != android ]]; then
+            if [[ "$PLATFORM" == mac-* || "$PLATFORM" == windows-* ]]; then
               pnpm --dir apps/desktop exec tauri signer generate --ci --write-keys "$RUNNER_TEMP/check.key" > /dev/null
               export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/check.key")"
               export LUMO_UPDATER_PUBLIC_KEY="$(cat "$RUNNER_TEMP/check.key.pub")"
@@ -329,6 +344,48 @@ jobs:
           else
             pnpm run client:build "$PLATFORM"
           fi
+      - name: Verify the packaged Linux Server and desktop AppImage
+        if: startsWith(matrix.platform, 'linux-') && steps.compile.outcome == 'success'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          shopt -s nullglob
+          appimages=(work/client-output/*-"$PLATFORM"-appimage-*.appimage)
+          server_packages=(work/client-output/*-"$PLATFORM"-deb-*.deb)
+          server_archives=(work/client-output/*-"$PLATFORM"-tar-gz-*.tar.gz)
+          test "${#appimages[@]}" -eq 1
+          test "${#server_packages[@]}" -eq 1
+          test "${#server_archives[@]}" -eq 1
+          bash scripts/verify-linux-server-packages.sh "${server_packages[0]}" "${server_archives[0]}"
+          chmod +x "${appimages[0]}"
+          xvfb-run -a dbus-run-session -- bash scripts/verify-desktop-appimage.sh "${appimages[0]}"
+      - name: Verify the macOS bundle CLI on the matching runner
+        if: steps.compile.outcome == 'success' && ((matrix.platform == 'mac-x64' && runner.arch == 'X64') || (matrix.platform == 'mac-arm64' && runner.arch == 'ARM64'))
+        env:
+          TARGET: ${{ matrix.target }}
+        run: node scripts/verify-installed-cli.mjs "$PWD/apps/desktop/src-tauri/target/$TARGET/release/bundle/macos/Lumo.app/Contents/MacOS/lumo"
+      - uses: actions/setup-python@v5
+        if: matrix.platform == 'windows-x64' && steps.compile.outcome == 'success'
+        with:
+          python-version: "3.12"
+      - name: Verify the Windows installer and registered console command
+        if: matrix.platform == 'windows-x64' && steps.compile.outcome == 'success'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem work/client-output/Lumo-*-windows-x64-*.exe)
+          if ($installers.Count -ne 1) { throw 'Expected one staged Windows installer' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'Lumo CLI Smoke'
+          $installer = Start-Process $installers[0].FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Lumo installer exited $($installer.ExitCode)" }
+          $env:Path = "$env:pythonLocation;" + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+          $command = (Get-Command lumo.exe -CommandType Application).Source
+          if ($command -ne (Join-Path $installDir 'cli\lumo.exe')) { throw "Unexpected lumo.exe at $command" }
+          python -m pip install --only-binary=:all: pywinpty==2.0.15
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the Windows terminal test dependency' }
+          node scripts/verify-installed-cli.mjs $command
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name != 'schedule' && startsWith(matrix.platform, 'mac-') && needs.plan.outputs.mode != 'check'
         with:
@@ -365,7 +422,7 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && github.ref == format('refs/tags/{0}', needs.plan.outputs.tag)))
     environment: macos-release
-    runs-on: macos-15-intel
+    runs-on: ${{ vars.LUMO_MACOS_INTEL_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -529,7 +586,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work/release-builds
-          for platform in mac-arm64 mac-x64 windows-x64 android; do
+          for platform in mac-arm64 mac-x64 windows-x64 android linux-x64 linux-arm64; do
             if [[ "$SOURCE" == archive ]]; then
               mv "work/downloaded/client-hosted/$platform" "work/release-builds/$platform"
             else
@@ -626,7 +683,7 @@ jobs:
 
   merge:
     needs: [plan, sync]
-    if: needs.sync.result == 'success' && needs.plan.outputs.release_branch != ''
+    if: needs.sync.result == 'success' && needs.plan.outputs.release_branch != '' && needs.plan.outputs.beta != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

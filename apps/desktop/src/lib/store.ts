@@ -21,6 +21,7 @@ import { taskGuidance } from "./task-guidance";
 import { createResourceScanner, mergeScannedResources } from "./resource-scan";
 import { startupPhase } from "./startup";
 import { createAgentDetector, currentAgentDetections } from "./agent-detection";
+import { invalidateModelCatalogs } from "./agent-models";
 import { readNavigation, rememberNavigation, restoreNavigation } from "./navigation-preference";
 import { teamTargets } from "./team-targets";
 import { asksForTeamwork } from "./team-governance";
@@ -79,7 +80,10 @@ const scanResourceRoot = createResourceScanner((cwd) =>
 const agentDetector = createAgentDetector({
   agents: () => useHub.getState().agents,
   probe: (agents) => call<Detection[]>("detect_agents", { agents }),
-  publish: (detections) => useHub.setState({ detections, detectionFailed: false }),
+  publish: (detections) => {
+    invalidateModelCatalogs();
+    useHub.setState({ detections, detectionFailed: false });
+  },
   onFailure: () => useHub.setState({ detectionFailed: true }),
   setDetecting: (detecting) => useHub.setState({ detecting }),
 });
@@ -993,10 +997,12 @@ export const useHub = create<Hub>((set, get) => ({
     let s = get();
     let attachments = suppliedAttachments ?? [];
     const rawText = text;
+    const selectedMentionNames = new Set<string>();
     text = text.replace(/\[@ [^\]]+\]/g, (token) => {
       const { id, label } = readMentionShortcode(token);
-      if (id === TEAM_MENTION) return "@team";
-      return `@${s.roles.find((r) => r.id === id)?.name || label || id || ""}`;
+      const name = id === TEAM_MENTION ? "team" : s.roles.find((r) => r.id === id)?.name || label;
+      if (name) selectedMentionNames.add(name);
+      return `@${name || id || ""}`;
     });
     if (
       !text.trim() &&
@@ -1218,6 +1224,15 @@ export const useHub = create<Hub>((set, get) => ({
     }
     const effectiveMentions =
       (editsMentions ? options.mentionIds : (original?.mentionIds ?? options.mentionIds)) || [];
+    const previousMentionNames = options.queuedMessageId
+      ? session.queuedMessages?.find((message) => message.id === options.queuedMessageId)
+          ?.mentionNames
+      : original?.mentionNames;
+    const mentionNames = selectedMentionNames.size
+      ? [...selectedMentionNames]
+      : editsMentions
+        ? undefined
+        : previousMentionNames;
     const workflowMentions = [...new Set(effectiveMentions)].filter((id) =>
       id.startsWith(WORKFLOW_MENTION),
     );
@@ -1270,6 +1285,7 @@ export const useHub = create<Hub>((set, get) => ({
             ? attachments
             : original?.attachments || attachments,
         mentionIds: mentions,
+        mentionNames,
         contextIds: options.contextIds || original?.contextIds || session.contextIds || [],
       };
       await runtime.runWorkflow(session.id, workflow, user, input, options.onAccepted);
@@ -1490,6 +1506,7 @@ export const useHub = create<Hub>((set, get) => ({
       time: retry?.time || Date.now(),
       attachments,
       mentionIds,
+      mentionNames,
       contextIds: options.contextIds || session.contextIds || [],
       commands: options.commands,
       guidanceObjective:
@@ -1625,7 +1642,7 @@ export const useHub = create<Hub>((set, get) => ({
             }),
           });
           patchSession(id, (t) => ({ ...t, messages: t.messages.filter((m) => m.id !== user.id) }));
-          await get().send(text, attachments, {
+          await get().send(retry && !options.editMessageId ? text : rawText, attachments, {
             ...options,
             sessionId: id,
             retryMessageId: undefined,
