@@ -56,8 +56,7 @@ import { canKeepDesktop } from "@lumo/protocol/remote-types";
 import { RemoteWindow } from "./RemoteWindow";
 import { DeviceTaskReply } from "./DeviceCoordination";
 import { DeviceMentions, type DeviceMention } from "./DeviceMentions";
-import { backgroundSession, useBackgroundCatalog, useBackgroundTasks } from "./background-tasks";
-import { BackgroundTaskReply, RemoteAvailabilityCard } from "./RemoteAvailabilityCard";
+import { RemoteAvailabilityCard } from "./RemoteAvailabilityCard";
 import { deviceCoordinator } from "./device-coordination";
 import { useUsageMetrics } from "./usage";
 import * as Clipboard from "expo-clipboard";
@@ -473,7 +472,6 @@ function Mobile({ locale }: { locale: Locale }) {
       ? lumoReply.reference
       : undefined;
   const [dismissedSuggestion, setDismissedSuggestion] = useState("");
-  const [background, setBackground] = useState(false);
   const [caret, setCaret] = useState(0);
   const setDraft = (text: string | ((previous: string) => string)) => {
     setDraftText(text);
@@ -482,7 +480,6 @@ function Mobile({ locale }: { locale: Locale }) {
       setReferences([]);
       setLumoReply(undefined);
       setDismissedSuggestion("");
-      setBackground(false);
       setCaret(text.length);
     }
   };
@@ -491,7 +488,6 @@ function Mobile({ locale }: { locale: Locale }) {
   const composerInput = useRef<TextInput>(null);
   const newConversationPreferences = useNewConversationPreferences(state.activeDeviceId);
   const { preferences } = newConversationPreferences;
-  const [backgroundAgentId, setBackgroundAgentId] = useState("");
   const pendingSend = useRef<{ key: string; id: string } | null>(null);
   const [workspace, setDefaultWorkspace] = useState("");
   const [projectWorkspace, setProjectWorkspace] = useState<string>();
@@ -522,7 +518,6 @@ function Mobile({ locale }: { locale: Locale }) {
       setDraft("");
       setFiles([]);
       setSourceMessageId("");
-      setBackgroundAgentId("");
       pendingSend.current = null;
       setWorkspace("");
       setMode("single");
@@ -715,25 +710,10 @@ function Mobile({ locale }: { locale: Locale }) {
   const deviceId = state.activeDeviceId;
   const indicators = useTaskIndicators(deviceId);
   const connected = state.status === "connected";
-  const supportsBackground = !remoteApprovalOnly && !!state.availability?.nativeTasks;
-  const { catalog: backgroundCatalog, error: backgroundCatalogError } = useBackgroundCatalog(
-    deviceId,
-    connected && background,
-  );
-  const {
-    tasks: backgroundTasks,
-    refresh: refreshBackground,
-    add: addBackground,
-  } = useBackgroundTasks(deviceId, connected && supportsBackground);
-  const backgroundTask = backgroundTasks.find((task) => task.sessionId === sessionId);
-  const desktopSession = state.snapshot.sessions.find((session) => session.id === sessionId);
   const runs = useSyncExternalStore(deviceCoordinator.subscribe, () => deviceCoordinator.runs);
   const oldRuns = runs.filter((run) => !run.origin && run.tasks[0]?.deviceId === deviceId);
   const currentOldRun = oldRuns.find((run) => run.id === sessionId);
-  const current = useMemo(
-    () => desktopSession ?? (backgroundTask ? backgroundSession(backgroundTask) : undefined),
-    [desktopSession, backgroundTask],
-  );
+  const current = state.snapshot.sessions.find((session) => session.id === sessionId);
   const visibleSession =
     foreground &&
     connected &&
@@ -777,9 +757,6 @@ function Mobile({ locale }: { locale: Locale }) {
   const lumoUnavailable = lumoPage && !lumoHistoryReady && !lumoLoading;
   const displaySessions = [
     ...state.snapshot.sessions.filter((session) => !session.scheduleId && session.kind !== "lumo"),
-    ...backgroundTasks
-      .filter((task) => !state.snapshot.sessions.some((session) => session.id === task.sessionId))
-      .map(backgroundSession),
     ...oldRuns.map((run) => ({
       id: run.id,
       name: run.title,
@@ -999,8 +976,7 @@ function Mobile({ locale }: { locale: Locale }) {
       utilityPage ||
       openingLinkedSession ||
       (lumoPage && !lumoNeedsView) ||
-      currentOldRun ||
-      (backgroundTask && !desktopSession)
+      currentOldRun
     )
       return;
     const token = syncReads.begin("view", syncScope);
@@ -1032,8 +1008,6 @@ function Mobile({ locale }: { locale: Locale }) {
     openingLinkedSession,
     lumoPage,
     lumoNeedsView,
-    backgroundTask?.sessionId,
-    desktopSession?.id,
     currentOldRun?.id,
     syncRetry,
   ]);
@@ -1278,16 +1252,14 @@ function Mobile({ locale }: { locale: Locale }) {
     !activeShare &&
     (!lumoPage || (lumoHistoryReady && lumo.supported)) &&
     !current?.archivedAt &&
-    (desktopSession || (connected && !sessionId));
+    (current || (connected && !sessionId));
   const composerOverlap =
     showComposer && current?.messages.length && !pendingApprovals.length ? 16 : 0;
   const selectedPermission = permissions.find((item) => item.id === activePermission)?.name;
-  const availableAgents = background ? backgroundCatalog?.agents || [] : state.snapshot.agents;
-  const availableWorkspaces = background
-    ? backgroundCatalog?.workspaces || []
-    : state.snapshot.workspaces;
-  const draftAgentId = background ? backgroundAgentId || preferences.agentId : preferences.agentId;
-  const draftAgent = availableAgents.find((item) => item.id === draftAgentId) || availableAgents[0];
+  const availableAgents = state.snapshot.agents;
+  const availableWorkspaces = state.snapshot.workspaces;
+  const draftAgent =
+    availableAgents.find((item) => item.id === preferences.agentId) || availableAgents[0];
   const agentId = current?.agentId || draftAgent?.id;
   const workspaceId = current?.workspaceId ?? projectWorkspace ?? workspace;
   const workspaceName =
@@ -1326,7 +1298,6 @@ function Mobile({ locale }: { locale: Locale }) {
               )
             : "";
   const draftAccountId =
-    !background &&
     draftAgent?.id === preferences.agentId &&
     state.snapshot.providerInstances?.some(
       (item) => item.id === preferences.providerInstanceId && item.agentId === preferences.agentId,
@@ -1334,7 +1305,6 @@ function Mobile({ locale }: { locale: Locale }) {
       ? preferences.providerInstanceId
       : "";
   const canReuseModel =
-    !background &&
     draftAgent?.id === preferences.agentId &&
     draftAccountId === preferences.providerInstanceId &&
     (draftAgent?.customModels !== false || !preferences.model.startsWith("custom:"));
@@ -1387,13 +1357,11 @@ function Mobile({ locale }: { locale: Locale }) {
     !!state.devices?.length &&
     !current?.deviceTask &&
     !sourceMessageId &&
-    !background &&
     !references.length &&
     !activeLumoReply &&
     !files.length;
   const supportsComposer =
     !!state.snapshot.capabilities?.includes("composer_catalog") &&
-    !background &&
     !sourceMessageId &&
     !mentions.length;
   const token =
@@ -1411,7 +1379,12 @@ function Mobile({ locale }: { locale: Locale }) {
       : null;
   const catalog = useComposerCatalog(
     supportsComposer && deviceId && agentId
-      ? { deviceId, agentId, workspaceId, sessionId: sessionId || undefined }
+      ? {
+          deviceId,
+          agentId,
+          workspaceId,
+          sessionId: sessionId || undefined,
+        }
       : undefined,
     connected,
     activeSuggestion?.trigger,
@@ -1459,16 +1432,7 @@ function Mobile({ locale }: { locale: Locale }) {
     );
     composerInput.current?.focus();
   };
-  const backgroundEnabled =
-    !sessionId &&
-    supportsBackground &&
-    selectedMode === "single" &&
-    !mentions.length &&
-    !references.length &&
-    !files.length;
-  const backgroundReady =
-    backgroundEnabled && availableWorkspaces.some((item) => item.id === workspaceId);
-  const waitingForPreferences = !sessionId && !background && !newConversationPreferences.ready;
+  const waitingForPreferences = !sessionId && !newConversationPreferences.ready;
   const agentSettingsDisabled =
     busy || !connected || !!current?.archivedAt || waitingForPreferences;
   const modelName = selectedModel.startsWith("native:")
@@ -1518,14 +1482,12 @@ function Mobile({ locale }: { locale: Locale }) {
         ? selectedEffort
         : "");
     if (!current) {
-      if (background) setBackgroundAgentId(nextAgent);
-      else
-        newConversationPreferences.remember({
-          agentId: nextAgent,
-          providerInstanceId: nextAccount,
-          model: nextModel,
-          reasoningEffort: effort,
-        });
+      newConversationPreferences.remember({
+        agentId: nextAgent,
+        providerInstanceId: nextAccount,
+        model: nextModel,
+        reasoningEffort: effort,
+      });
       finishConfiguration();
       return;
     }
@@ -1603,7 +1565,6 @@ function Mobile({ locale }: { locale: Locale }) {
         setPicker(null);
       });
     } else {
-      setBackground(false);
       setMode(nextMode);
       setPicker(null);
     }
@@ -1724,7 +1685,6 @@ function Mobile({ locale }: { locale: Locale }) {
     if (tab === "lumo") return;
     clearFiles();
     setDraft("");
-    setBackground(false);
     setSourceMessageId("");
     navigate("lumo", lumo.parent?.id || "");
   };
@@ -1763,51 +1723,6 @@ function Mobile({ locale }: { locale: Locale }) {
       let turn: OutgoingMessage | undefined;
       let targetSessionId = sessionId;
       try {
-        if (background) {
-          if (!backgroundReady || !agentId || !input.trim())
-            throw new Error(
-              localize(
-                "请选择项目和 Agent 后发送后台任务。",
-                "Choose a project and an Agent before sending a background task.",
-              ),
-            );
-          const key = JSON.stringify([deviceId, workspaceId, agentId, input]);
-          if (pendingSend.current?.key !== key)
-            pendingSend.current = { key, id: Crypto.randomUUID() };
-          const result = await connection.request<{
-            id: string;
-            sessionId: string;
-            runId: string;
-            accepted: boolean;
-          }>("native_run", {
-            requestId: pendingSend.current.id,
-            workspaceId,
-            agentId,
-            text: input,
-          });
-          if (!result.accepted || !result.sessionId)
-            throw new Error(
-              localize(
-                "电脑尚未确认受理任务，请重试。",
-                "The computer has yet to accept the task. Try again.",
-              ),
-            );
-          if (connection.state.activeDeviceId !== deviceId) return;
-          addBackground({
-            ...result,
-            text: input,
-            status: "queued",
-            approvals: [],
-            result: null,
-            createdAt: Date.now(),
-          });
-          followMessages.current = true;
-          setSessionId(result.sessionId);
-          setDraft("");
-          pendingSend.current = null;
-          void refreshBackground().catch(() => {});
-          return true;
-        }
         if (activeSuggestion)
           throw new Error(
             localize(
@@ -1951,7 +1866,7 @@ function Mobile({ locale }: { locale: Locale }) {
   };
   const mobileVoice = useVoiceInput({
     language: locale === "en" ? "en-US" : "zh-CN",
-    owner: JSON.stringify([deviceId, sessionId, workspaceId, tab, background, sourceMessageId]),
+    owner: JSON.stringify([deviceId, sessionId, workspaceId, tab, sourceMessageId]),
     enabled: showComposer && tab === "new" && connected && !current?.archivedAt,
     text: draft,
     setText: (value) => {
@@ -2123,7 +2038,6 @@ function Mobile({ locale }: { locale: Locale }) {
       !busy &&
       !sending &&
       !current.archivedAt &&
-      !background &&
       !!state.snapshot.capabilities?.includes("text_references");
     return (
       <LumoMessage
@@ -2159,7 +2073,7 @@ function Mobile({ locale }: { locale: Locale }) {
           if (
             text === undefined &&
             connected &&
-            desktopSession?.messages.some((item) => item.id === message.id)
+            current?.messages.some((item) => item.id === message.id)
           )
             copyMessage(current.id, message.id, false);
           else
@@ -2932,7 +2846,7 @@ function Mobile({ locale }: { locale: Locale }) {
                                 </Text>
                               )}
                               {!lumoConversation &&
-                                desktopSession?.messages.some((message) => message.id === m.id) && (
+                                current?.messages.some((message) => message.id === m.id) && (
                                   <Pressable
                                     accessibilityRole="button"
                                     accessibilityLabel={localize("复制消息", "Copy message")}
@@ -3091,16 +3005,6 @@ function Mobile({ locale }: { locale: Locale }) {
                   ].map((task) => (
                     <DeviceTaskReply key={task.id} task={task} onOpen={openTaskSession} />
                   ))}
-                {backgroundTask &&
-                  deviceId &&
-                  (!desktopSession?.messages.some((message) => message.role === "assistant") ||
-                    (backgroundTask.approvals.length > 0 && !pendingApprovals.length)) && (
-                    <BackgroundTaskReply
-                      task={backgroundTask}
-                      deviceId={deviceId}
-                      onUpdate={() => void refreshBackground().catch(() => {})}
-                    />
-                  )}
                 {!messages.length && renderOutgoing(visibleOutgoing)}
               </ScrollView>
               {activeShare && <MobileShareTextSelection host={shareHistory} draft={share.draft} />}
@@ -3360,11 +3264,7 @@ function Mobile({ locale }: { locale: Locale }) {
                         color={colors.accent}
                       />
                       <Text numberOfLines={1} style={styles.contextText}>
-                        {background
-                          ? localize("后台执行", "Background")
-                          : lumoPage
-                            ? localize("Lumo 管家", "Assistant")
-                            : modeName}
+                        {lumoPage ? localize("Lumo 管家", "Assistant") : modeName}
                       </Text>
                       <Ionicons name="chevron-down" size={12} color={colors.muted} />
                     </Pressable>
@@ -3372,13 +3272,7 @@ function Mobile({ locale }: { locale: Locale }) {
                       accessibilityRole="button"
                       accessibilityLabel={localize("添加文件或图片", "Add files or images")}
                       style={[styles.iconButton, styles.composerShortcut]}
-                      disabled={
-                        busy ||
-                        !connected ||
-                        !!current?.archivedAt ||
-                        background ||
-                        !!mentions.length
-                      }
+                      disabled={busy || !connected || !!current?.archivedAt || !!mentions.length}
                       onPress={attach}
                     >
                       <Ionicons name="attach-outline" size={19} color={colors.accent} />
@@ -3485,7 +3379,9 @@ function Mobile({ locale }: { locale: Locale }) {
                           onPress={() => {
                             setFiles((previous) => previous.filter((item) => item.id !== file.id));
                             void connection
-                              .request("upload_remove", { uploadId: file.id })
+                              .request("upload_remove", {
+                                uploadId: file.id,
+                              })
                               .catch(() => {});
                           }}
                           style={styles.attachmentChip}
@@ -3516,16 +3412,10 @@ function Mobile({ locale }: { locale: Locale }) {
                       <Ionicons name="close" size={15} color={colors.muted} />
                     </Pressable>
                   )}
-                  {!!(
-                    sendError ||
-                    (background && backgroundCatalogError) ||
-                    (!connected && state.error)
-                  ) && (
+                  {!!(sendError || (!connected && state.error)) && (
                     <View style={{ paddingHorizontal: 8, paddingBottom: 5 }}>
                       <Text accessibilityRole="alert" style={styles.smallMuted}>
-                        {connectionMessage(
-                          sendError || (background && backgroundCatalogError) || state.error,
-                        )}
+                        {connectionMessage(sendError || state.error)}
                       </Text>
                       {!connected && state.pairing && (
                         <Pressable
@@ -3572,13 +3462,11 @@ function Mobile({ locale }: { locale: Locale }) {
                             ? localize("发送后加入任务队列…", "Send to the task queue…")
                             : mentions.length
                               ? localize("描述协作任务…", "Describe the team task…")
-                              : background
-                                ? localize("描述后台任务…", "Describe the background task…")
-                                : current
-                                  ? localize("继续这个对话…", "Continue chatting…")
-                                  : selectedMode === "team"
-                                    ? localize("描述协作任务…", "Describe the team task…")
-                                    : localize("给 Agent 发送消息…", "Message the Agent…")
+                              : current
+                                ? localize("继续这个对话…", "Continue chatting…")
+                                : selectedMode === "team"
+                                  ? localize("描述协作任务…", "Describe the team task…")
+                                  : localize("给 Agent 发送消息…", "Message the Agent…")
                       }
                       placeholderTextColor={nav.secondary}
                       multiline
@@ -3635,7 +3523,6 @@ function Mobile({ locale }: { locale: Locale }) {
                         (selectedMode === "team" && !roles.length && !current?.busy) ||
                         !connected ||
                         (!agentId && !mentions.length) ||
-                        (background && !backgroundReady) ||
                         !!activeSuggestion ||
                         (!!mentions.length &&
                           (!draft.trim() || !!files.length || !!current?.busy)) ||
@@ -4463,7 +4350,7 @@ function Mobile({ locale }: { locale: Locale }) {
                               label: localize("选择 Agent", "Choose an Agent"),
                               value: agentName,
                             },
-                            ...(!background && canConfigureAgent && agentId
+                            ...(canConfigureAgent && agentId
                               ? [
                                   {
                                     id: "model",
@@ -4473,8 +4360,7 @@ function Mobile({ locale }: { locale: Locale }) {
                                   } as const,
                                 ]
                               : []),
-                            ...(!background &&
-                            canConfigureReasoning &&
+                            ...(canConfigureReasoning &&
                             !cursorModelVariants &&
                             agentId &&
                             (!!reasoningModel?.supportedReasoningEfforts?.length ||
@@ -4493,7 +4379,7 @@ function Mobile({ locale }: { locale: Locale }) {
                                   } as const,
                                 ]
                               : []),
-                            ...(!background &&
+                            ...(canConfigureAgent &&
                             (current?.providerInstanceId ||
                               state.snapshot.providerInstances?.some(
                                 (item) => item.agentId === agentId,
@@ -4513,8 +4399,7 @@ function Mobile({ locale }: { locale: Locale }) {
                                   } as const,
                                 ]
                               : []),
-                            ...(!background &&
-                            state.snapshot.capabilities?.includes("session_permission")
+                            ...(state.snapshot.capabilities?.includes("session_permission")
                               ? [
                                   {
                                     id: "permission",
@@ -4783,7 +4668,7 @@ function Mobile({ locale }: { locale: Locale }) {
                               accessibilityRole="button"
                               accessibilityLabel={localize("切换为", "Switch to") + item.name}
                               accessibilityState={{
-                                selected: !background && selectedMode === item.id,
+                                selected: selectedMode === item.id,
                               }}
                               disabled={
                                 busy ||
@@ -4792,7 +4677,7 @@ function Mobile({ locale }: { locale: Locale }) {
                               }
                               style={[
                                 styles.modeOption,
-                                !background && selectedMode === item.id && styles.teamContext,
+                                selectedMode === item.id && styles.teamContext,
                               ]}
                               onPress={() => void configure(item.id)}
                             >
@@ -4801,42 +4686,11 @@ function Mobile({ locale }: { locale: Locale }) {
                                 <Text style={styles.sheetOptionText}>{item.name}</Text>
                                 <Text style={styles.smallMuted}>{item.description}</Text>
                               </View>
-                              {!background && selectedMode === item.id && (
+                              {selectedMode === item.id && (
                                 <Ionicons name="checkmark" size={20} color={colors.accent} />
                               )}
                             </Pressable>
                           ))}
-                          {!sessionId && supportsBackground && (
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={localize("后台执行", "Run in background")}
-                              accessibilityState={{ selected: background }}
-                              disabled={busy || !!files.length || !!mentions.length}
-                              style={[styles.modeOption, background && styles.teamContext]}
-                              onPress={() => {
-                                setMode("single");
-                                setBackgroundAgentId("");
-                                setBackground(true);
-                                setPicker(null);
-                              }}
-                            >
-                              <Ionicons name="moon-outline" size={22} color={colors.accent} />
-                              <View style={{ flex: 1, gap: 4 }}>
-                                <Text style={styles.sheetOptionText}>
-                                  {localize("后台执行", "Run in background")}
-                                </Text>
-                                <Text style={styles.smallMuted}>
-                                  {localize(
-                                    "选择项目后发送，关闭电脑窗口后继续执行。",
-                                    "Choose a project and send. Tasks keep running after you close the desktop window.",
-                                  )}
-                                </Text>
-                              </View>
-                              {background && (
-                                <Ionicons name="checkmark" size={20} color={colors.accent} />
-                              )}
-                            </Pressable>
-                          )}
                           {!!(modeLock || !roles.length) && (
                             <Text style={styles.smallMuted}>
                               {modeLock ||
@@ -5211,26 +5065,13 @@ function Mobile({ locale }: { locale: Locale }) {
                         )
                       ) : (
                         <>
-                          {!background && (
-                            <Action
-                              secondary
-                              title={localize("浏览电脑目录", "Browse computer folders")}
-                              icon="folder-open-outline"
-                              disabled={!connected}
-                              onPress={() => void browseProjects()}
-                            />
-                          )}
-                          {background && !backgroundCatalog && !backgroundCatalogError && (
-                            <ActivityIndicator color={colors.accent} />
-                          )}
-                          {background && backgroundCatalog && !availableWorkspaces.length && (
-                            <Text style={styles.empty}>
-                              {localize(
-                                "请先在电脑端添加项目。",
-                                "Add a project on your computer first.",
-                              )}
-                            </Text>
-                          )}
+                          <Action
+                            secondary
+                            title={localize("浏览电脑目录", "Browse computer folders")}
+                            icon="folder-open-outline"
+                            disabled={!connected}
+                            onPress={() => void browseProjects()}
+                          />
                           {[
                             { id: "", name: localize("无项目", "No project") },
                             ...availableWorkspaces,

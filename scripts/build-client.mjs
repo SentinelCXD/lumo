@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { readFile, mkdir, access } from "node:fs/promises";
+import { readFile, mkdir, access, mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { resolve, delimiter } from "node:path";
+import { tmpdir } from "node:os";
 import { deploymentEnvironment, deploymentOrigin } from "./deployment-environment.mjs";
 import { macosBuildConfig, verifyMacosApp } from "./macos-signing.mjs";
 import { recordReleaseSource } from "./release-source.mjs";
+import { installerExtensions } from "./lib/release-platforms.mjs";
 const root = resolve(import.meta.dirname, "..");
 const platform = process.argv[2];
 const phase = process.argv[3];
@@ -65,6 +67,21 @@ function run(command, args, cwd = root) {
     );
   });
 }
+async function stageInstaller(file, installerPlatform, preview = true) {
+  await access(file);
+  await run(process.execPath, [
+    "--experimental-strip-types",
+    "scripts/stage-web-release.mjs",
+    "--file",
+    file,
+    "--platform",
+    installerPlatform,
+    "--version",
+    version,
+    ...(preview ? ["--preview"] : []),
+  ]);
+}
+
 let artifact;
 await mkdir(resolve(root, "work/artifacts"), { recursive: true });
 if (platform in targets) {
@@ -135,6 +152,42 @@ if (platform in targets) {
   } else {
     artifact = resolve(bundle, `nsis/Lumo_${version}_x64-setup.exe`);
   }
+} else if (platform === "linux-x64" || platform === "linux-arm64") {
+  if (process.platform !== "linux" || platform !== `linux-${process.arch}`)
+    throw Error(`${platform} packages require a matching Linux builder`);
+  const output = await mkdtemp(resolve(tmpdir(), "lumo-linux-packages-"));
+  try {
+    const desktopTarget = resolve(root, env.CARGO_TARGET_DIR || "apps/desktop/src-tauri/target");
+    env.CARGO_TARGET_DIR = desktopTarget;
+    env.NODE_OPTIONS ??= "--max-old-space-size=8192";
+    env.LUMO_HEADLESS_PACKAGE_OUTPUT = output;
+    // This release entry point builds both native artifacts for the runner's architecture.
+    delete env.LUMO_SERVER_TARGET;
+    delete env.TAURI_SIGNING_PRIVATE_KEY;
+    delete env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+    await run("pnpm", ["run", "package:headless-host:linux"]);
+    const architecture = process.arch === "arm64" ? "aarch64" : "amd64";
+    const serverArchitecture = process.arch === "arm64" ? "arm64" : "amd64";
+    const appImage = resolve(
+      desktopTarget,
+      "release/bundle/appimage",
+      `Lumo_${version}_${architecture}.AppImage`,
+    );
+    env.APPIMAGE_EXTRACT_AND_RUN ??= "1";
+    const desktopArgs = ["run", "desktop:build", "--bundles", "appimage", "--", "--locked"];
+    if (env.LUMO_CARGO_TIMINGS === "1") desktopArgs.push("--timings");
+    await run("pnpm", desktopArgs);
+
+    for (const [id, extension] of Object.entries(installerExtensions[platform])) {
+      const file =
+        extension === ".appimage"
+          ? appImage
+          : resolve(output, `lumo-server_${version}_${serverArchitecture}${extension}`);
+      await stageInstaller(file, id, env.LUMO_RELEASE_CHECK === "1");
+    }
+  } finally {
+    await rm(output, { recursive: true, force: true });
+  }
 } else if (platform === "android") {
   await run("pnpm", ["run", "mobile:android"]);
   artifact = resolve(root, "apps/mobile/android/app/build/outputs/apk/release/app-release.apk");
@@ -177,19 +230,10 @@ if (platform in targets) {
   ]);
   artifact = resolve(root, "work/artifacts/ios/Lumo.ipa");
 } else
-  throw new Error("Usage: node scripts/build-client.mjs mac-arm64|mac-x64|windows-x64|android|ios");
-await access(artifact);
-await run("node", [
-  "--experimental-strip-types",
-  "scripts/stage-web-release.mjs",
-  "--file",
-  artifact,
-  "--platform",
-  platform,
-  "--version",
-  version,
-  "--preview",
-]);
+  throw new Error(
+    "Usage: node scripts/build-client.mjs mac-arm64|mac-x64|windows-x64|linux-x64|linux-arm64|android|ios",
+  );
+if (artifact) await stageInstaller(artifact, platform);
 if (platform in targets) await run("node", ["scripts/stage-client-update.mjs", platform]);
 if (platform !== "ios")
   await recordReleaseSource(
@@ -200,4 +244,4 @@ if (platform !== "ios")
       publicOrigin: origin,
     },
   );
-console.log(`Verified package staged: ${artifact}`);
+console.log(`Verified packages staged: ${platform}`);

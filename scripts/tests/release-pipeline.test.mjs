@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { desktopReleaseVersion, releaseNotes } from "../desktop-release-version.mjs";
-import { assembleRelease, platforms, releaseBase } from "../github-release.mjs";
+import { assembleRelease, platforms, releaseBase, validateManifests } from "../github-release.mjs";
+import { installerExtensions } from "../lib/release-platforms.mjs";
 import { validateReleaseSource } from "../release-source.mjs";
 import {
   githubClient,
@@ -120,7 +121,7 @@ test("desktop version synchronization supports Windows CRLF Cargo files", async 
   );
 });
 
-function signer() {
+function signer(releaseVersion = version) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const keyId = randomBytes(8);
   const raw = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
@@ -132,7 +133,7 @@ function signer() {
     signature(bytes) {
       const signature = sign(null, createHash("blake2b512").update(bytes).digest(), privateKey);
       const record = Buffer.concat([Buffer.from("ED"), keyId, signature]);
-      const comment = `timestamp:123 version:${version}`;
+      const comment = `timestamp:123 version:${releaseVersion}`;
       const global = sign(null, Buffer.concat([signature, Buffer.from(comment)]), privateKey);
       return Buffer.from(
         `untrusted comment: test\n${record.toString("base64")}\ntrusted comment: ${comment}\n${global.toString("base64")}\n`,
@@ -140,32 +141,35 @@ function signer() {
     },
   };
 }
-async function artifacts(t) {
+async function artifacts(t, releaseVersion = version) {
+  const releaseTag = `v${releaseVersion}`;
   const root = await directory(t),
     input = join(root, "input"),
     output = join(root, "output");
-  const signing = signer();
+  const signing = signer(releaseVersion);
   for (const [platform, target] of Object.entries(platforms)) {
     const dir = join(input, platform);
-    const installer = Buffer.from("installer " + platform);
-    const filename = `Lumo-${platform}${platform.startsWith("mac-") ? ".zip" : platform === "android" ? ".apk" : ".exe"}`;
-    const entry = {
-      platform,
-      version: platform === "android" ? mobileVersion : version,
-      url: "/downloads/" + filename,
-      bytes: installer.length,
-      sha256: hash(installer),
-      preview: true,
-    };
-    await put(dir, filename, installer);
-    await put(dir, "latest.json", json({ artifacts: [entry] }));
+    const installers = [];
+    for (const [id, extension] of Object.entries(installerExtensions[platform])) {
+      const installer = Buffer.from("installer " + id);
+      const filename = `Lumo-${id}${extension}`;
+      await put(dir, filename, installer);
+      installers.push({
+        platform: id,
+        version: platform === "android" ? mobileVersion : releaseVersion,
+        url: "/downloads/" + filename,
+        bytes: installer.length,
+        sha256: hash(installer),
+      });
+    }
+    await put(dir, "latest.json", json({ artifacts: installers }));
     await put(
       dir,
       "release-source.json",
       json({
         schemaVersion: 1,
         sourceSha: sha,
-        desktopVersion: version,
+        desktopVersion: releaseVersion,
         mobileVersion,
         platform,
         kind: "release",
@@ -180,7 +184,7 @@ async function artifacts(t) {
         dir,
         "updates.json",
         json({
-          version,
+          version: releaseVersion,
           notes: "Verified fixes",
           artifacts: [
             {
@@ -196,7 +200,7 @@ async function artifacts(t) {
     }
   }
   const assemble = () =>
-    assembleRelease(input, output, repository, tag, signing.key, {
+    assembleRelease(input, output, repository, releaseTag, signing.key, {
       sourceSha: sha,
       mobileVersion,
       publicOrigin,
@@ -210,9 +214,116 @@ test("assembles and verifies all platforms, signatures, source commits and an as
   const provenance = JSON.parse(await readFile(join(fixture.output, "release-provenance.json")));
   validateProvenance(provenance, { repository, tag, sourceSha: sha });
   assert.equal(provenance.assets.length + 1, (await readdir(fixture.output)).length);
+  const latest = JSON.parse(await readFile(join(fixture.output, "latest.json")));
+  assert.deepEqual(
+    latest.artifacts
+      .filter((item) => item.platform.startsWith("linux-"))
+      .map((item) => item.platform),
+    [
+      "linux-x64-deb",
+      "linux-x64-tar-gz",
+      "linux-x64-appimage",
+      "linux-arm64-deb",
+      "linux-arm64-tar-gz",
+      "linux-arm64-appimage",
+    ],
+  );
   const updates = JSON.parse(await readFile(join(fixture.output, "updates.json")));
   assert.equal(updates.artifacts.length, 3);
   assert.ok(updates.artifacts.every((a) => a.url.startsWith(releaseBase(repository, tag))));
+  const base = releaseBase(repository, tag);
+  const legacy = {
+    artifacts: latest.artifacts.filter((item) => !item.platform.startsWith("linux-")),
+  };
+  assert.doesNotThrow(() => validateManifests(legacy, updates, base, tag, { allowLegacy: true }));
+  assert.throws(() => validateManifests(legacy, updates, base, tag), /required installer/);
+  const beforeAppImage = {
+    artifacts: latest.artifacts.filter((item) => !item.platform.endsWith("-appimage")),
+  };
+  assert.doesNotThrow(() =>
+    validateManifests(beforeAppImage, updates, base, tag, { allowLegacy: true }),
+  );
+  assert.throws(() => validateManifests(beforeAppImage, updates, base, tag), /required installer/);
+  const beforeStandalone = {
+    artifacts: latest.artifacts.map((item) =>
+      item.platform.endsWith("-tar-gz")
+        ? {
+            ...item,
+            platform: item.platform.replace(/-tar-gz$/, "-rpm"),
+            url: item.url.replace(/\.tar\.gz$/, ".rpm"),
+            downloadUrl: item.downloadUrl.replace(/\.tar\.gz$/, ".rpm"),
+          }
+        : item,
+    ),
+  };
+  assert.doesNotThrow(() =>
+    validateManifests(beforeStandalone, updates, base, tag, { allowLegacy: true }),
+  );
+  assert.throws(
+    () => validateManifests(beforeStandalone, updates, base, tag),
+    /Invalid installer platform/,
+  );
+  const partial = {
+    artifacts: latest.artifacts.filter((item) => item.platform !== "linux-arm64-appimage"),
+  };
+  assert.throws(
+    () => validateManifests(partial, updates, base, tag, { allowLegacy: true }),
+    /required installer/,
+  );
+});
+
+test("stages the Linux Server archive with the compound extension and verifies its bytes", async (t) => {
+  const work = await directory(t);
+  const bytes = Buffer.from("server archive fixture");
+  for (const [platform, filename] of [
+    ["linux-x64-tar-gz", "lumo-server.tar.gz"],
+    ["linux-arm64-appimage", "Lumo.AppImage"],
+  ]) {
+    await put(work, filename, bytes);
+    execFileSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "scripts/stage-web-release.mjs",
+        "--file",
+        join(work, filename),
+        "--platform",
+        platform,
+        "--version",
+        version,
+      ],
+      { env: { ...process.env, LUMO_CLIENT_OUTPUT: work } },
+    );
+  }
+  const { artifacts } = JSON.parse(await readFile(join(work, "latest.json"), "utf8"));
+  assert.equal(artifacts.length, 2);
+  assert.ok(artifacts[0].url.endsWith(".tar.gz"));
+  assert.ok(artifacts[1].url.endsWith(".appimage"));
+  for (const item of artifacts) {
+    assert.equal(item.bytes, bytes.length);
+    assert.equal(item.sha256, hash(bytes));
+    assert.deepEqual(await readFile(join(work, item.url.split("/").at(-1))), bytes);
+  }
+  const mismatch = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "scripts/stage-web-release.mjs",
+      "--file",
+      join(work, "Lumo.AppImage"),
+      "--platform",
+      "linux-x64-tar-gz",
+      "--version",
+      version,
+    ],
+    { env: { ...process.env, LUMO_CLIENT_OUTPUT: work }, encoding: "utf8" },
+  );
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /请提供客户端安装包/);
+  assert.deepEqual(
+    JSON.parse(await readFile(join(work, "latest.json"), "utf8")).artifacts,
+    artifacts,
+  );
 });
 
 for (const [field, value] of [
@@ -248,7 +359,7 @@ test("rejects corrupt archives, missing platforms and wrong signing keys", async
   );
 });
 
-function fakeGitHub() {
+function fakeGitHub(releaseTag = tag) {
   const state = {
     sourceSha: undefined,
     release: undefined,
@@ -265,7 +376,7 @@ function fakeGitHub() {
     state: "uploaded",
     size: bytes.length,
     digest: "sha256:" + hash(bytes),
-    browser_download_url: releaseBase(repository, tag) + name,
+    browser_download_url: releaseBase(repository, releaseTag) + name,
     bytes,
   });
   const api = async (path, options = {}) => {
@@ -279,7 +390,7 @@ function fakeGitHub() {
       return {};
     }
     if (path === "releases/latest") return state.latest;
-    if (path === "releases/tags/" + tag)
+    if (path === "releases/tags/" + releaseTag)
       return state.release && !state.release.draft
         ? { ...state.release, assets: state.assets }
         : undefined;
@@ -291,7 +402,7 @@ function fakeGitHub() {
       );
     }
     if (path === "releases" && method === "POST") {
-      state.release = { id: 1, ...options.body, prerelease: false };
+      state.release = { id: 1, ...options.body };
       return state.release;
     }
     if (path === "releases/1" && method === "PATCH") {
@@ -323,10 +434,10 @@ function fakeGitHub() {
   };
   return { api, state, asset };
 }
-async function publication(t) {
-  const fixture = await artifacts(t);
+async function publication(t, releaseVersion = version) {
+  const fixture = await artifacts(t, releaseVersion);
   await fixture.assemble();
-  const github = fakeGitHub();
+  const github = fakeGitHub(`v${releaseVersion}`);
   const publish = (mode = "publish") =>
     publishRelease({
       api: github.api,
@@ -408,6 +519,66 @@ test("publishes only after every upload is verified and retries public publicati
     }),
     /different public origin/,
   );
+});
+
+test("publishes and verifies a signed preview without modifying the stable downloads or updates", async (t) => {
+  const beta = "0.4.0-beta";
+  const betaTag = `v${beta}`;
+  const fixture = await publication(t, beta);
+  fixture.state.latest = { tag_name: tag };
+  await fixture.publish();
+  assert.equal(fixture.state.release.prerelease, true);
+  assert.equal(fixture.state.release.make_latest, "false");
+  const release = await publishedRelease({
+    api: fixture.api,
+    repository,
+    tag: betaTag,
+    expectedSourceSha: sha,
+  });
+  assert.equal(release.latest.artifacts.length, 10);
+  assert.ok(release.latest.artifacts.every((item) => item.preview));
+
+  const incoming = join(fixture.root, "incoming");
+  const published = join(fixture.root, "website");
+  const stable = json({
+    artifacts: [{ platform: "mac-arm64", version, url: "/downloads/stable.zip" }],
+  });
+  await put(published, "latest.json", stable);
+  await put(published, "updates.json", json({ version }));
+  await put(incoming, "latest.json", json(release.latest));
+  const publisher = resolve(import.meta.dirname, "../publish-downloads-remote.mjs");
+  const run = (...args) =>
+    spawnSync(process.execPath, [publisher, incoming, published, ...args], { encoding: "utf8" });
+  assert.match(run().stderr, /version does not match its channel/);
+  await put(incoming, "updates.json", json(release.updates));
+  assert.match(run("preview.json").stderr, /cannot publish automatic updates/);
+  await rm(join(incoming, "updates.json"));
+  const result = run("preview.json");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await readFile(join(published, "latest.json"), "utf8"), stable);
+  assert.deepEqual(JSON.parse(await readFile(join(published, "updates.json"))), { version });
+  assert.deepEqual(JSON.parse(await readFile(join(published, "preview.json"))), release.latest);
+
+  let feedVersion = version;
+  const verify = () =>
+    verifyDistribution({
+      ...release,
+      origin: publicOrigin,
+      publicKey: fixture.signing.key,
+      fetch: async (raw) => {
+        const url = new URL(raw);
+        if (url.pathname === "/health") return Response.json({ ok: true });
+        if (url.pathname === "/downloads/preview.json") return Response.json(release.latest);
+        if (url.pathname.startsWith("/v1/client-updates/"))
+          return Response.json({ version: feedVersion });
+        const file = fixture.state.assets.find((item) => item.browser_download_url === url.href);
+        assert.ok(file, url.href);
+        return new Response(file.bytes);
+      },
+    });
+  await verify();
+  feedVersion = beta;
+  await assert.rejects(verify(), /Stable update feed contains a beta/);
 });
 
 test("an interrupted upload leaves a draft that can be completed at the same source and version", async (t) => {
@@ -681,7 +852,7 @@ test("artifact recovery accepts publication failures only after all trusted plat
   await assert.rejects(requireReusableBuild(api, repository, "41"), /unexpired client-mac-arm64/);
   artifacts[0].expired = false;
   const missingArtifact = artifacts.pop();
-  await assert.rejects(requireReusableBuild(api, repository, "41"), /unexpired client-android/);
+  await assert.rejects(requireReusableBuild(api, repository, "41"), /unexpired client-linux-arm64/);
   artifacts.push(missingArtifact);
   for (changes of [
     { head_repository: { full_name: "fork/lumo" } },
@@ -930,7 +1101,7 @@ test("a new annotated version tag builds only the verified matching release bran
       ...automatic,
       workflowRef: "refs/heads/main",
     }),
-    /stable vX.Y.Z tag/,
+    /vX.Y.Z-beta tag/,
   );
 });
 

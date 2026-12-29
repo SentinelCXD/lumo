@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(target_os = "macos")]
+#[path = "hermes_role_tests.rs"]
+mod hermes_role_tests;
 #[path = "admission_tests.rs"]
 mod admission_tests;
 #[path = "session_link_tests.rs"]
@@ -53,6 +56,7 @@ fn conversation_followup_reuses_original_and_tracks_real_runs_without_dispatch()
     assert!(connections::from_session(&store, &snapshot, "original-chat", Some("missing"), false, ready_proposal("missing-message")).is_err());
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn attached_resources_are_authoritative_current_deduplicated_and_revision_guarded() {
     let (dir, store) = store();
@@ -1869,7 +1873,7 @@ fn deferred_approvals_preserve_the_first_decision_and_roll_back_stale_requests()
     );
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 #[test]
 fn desktop_only_zcode_is_an_automatic_role_candidate() {
     // The child gets isolated Windows installation roots without changing other tests' environment.
@@ -1932,9 +1936,9 @@ fn desktop_only_zcode_is_an_automatic_role_candidate() {
     assert!(roles::automatic_candidates(&snapshot, path).is_empty());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 #[test]
-fn macos_desktop_zcode_can_be_selected_without_a_cli() {
+fn desktop_only_zcode_is_an_automatic_role_candidate() {
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
     // Use a separate home so the check never launches the developer's ZCode.
@@ -1945,7 +1949,7 @@ fn macos_desktop_zcode_can_be_selected_without_a_cli() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "task_inbox::tests::macos_desktop_zcode_can_be_selected_without_a_cli",
+                "task_inbox::tests::desktop_only_zcode_is_an_automatic_role_candidate",
                 "--nocapture",
             ])
             .env(FIXTURE_HOME, scratch.path())

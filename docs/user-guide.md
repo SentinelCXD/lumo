@@ -62,6 +62,136 @@
 
 核对文件内容和保存位置，需要改动时在原会话告诉 Agent 要改哪些条目。体验示例可直接点「打开成果」或「打开所在目录」。点击开始后会使用所选供应商的额度。
 
+<!-- chapter: headless -->
+## Headless Host 与命令行
+<!-- keywords: Linux 安装 Headless Host CLI 终端 无界面 systemd Ubuntu Debian Fedora AppImage 命令 模型切换 远程配对 -->
+
+Lumo 对同一个数据目录只启动一个实例。你可以打开桌面窗口，也可以在服务器上让它在后台常驻。项目、会话、任务队列、Agent 和模型配置由同一个实例管理。已配对手机和其他电脑使用原来的入口。
+
+### 安装 CLI <!-- install-cli -->
+
+Headless CLI 从 `0.4.0-beta` 开始随桌面包提供。先运行 `lumo --version` 和 `lumo --help` 确认安装版本及 `host`、`connect` 命令。[下载 Headless CLI 预览版](https://lumo.org.cn/download?channel=beta)
+
+- **macOS** 将 Lumo 安装到「应用程序」，打开一次以注册 `~/.local/bin/lumo`，然后重新打开终端。用 `type -a lumo` 确认 PATH 中先找到哪个版本，也可直接运行 `/Applications/Lumo.app/Contents/MacOS/lumo`。
+- **Windows** 安装器会自动为当前用户注册 `lumo`。安装完成后，从开始菜单重新打开 PowerShell 或命令提示符，用 `where.exe lumo` 确认入口。也可直接运行安装目录中的 `cli\lumo.exe`。
+- **Linux** 运行 `uname -m` 查看架构，`x86_64` 选 x86-64，`aarch64` 选 ARM64。在图形桌面上使用 AppImage，无桌面环境使用独立 Server。两者均以 Ubuntu 24.04 为兼容基线，Server 需要 glibc 2.39 或更新版本。[Linux 下载页](https://lumo.org.cn/download?platform=linux-x64) · [Linux Server 指南](headless-host-linux.md)
+
+在 Linux 图形会话中，用下载的文件名替换 `FILE.AppImage`。省略参数会打开桌面。在本章后续命令中，可用 AppImage 文件路径代替 `lumo`。
+
+```sh
+chmod +x ./FILE.AppImage
+./FILE.AppImage
+# 在另一个终端连接桌面实例
+./FILE.AppImage --help
+./FILE.AppImage connect
+./FILE.AppImage host status --json
+```
+
+如果系统缺少 FUSE，可以用 `APPIMAGE_EXTRACT_AND_RUN=1 ./FILE.AppImage` 解包启动。运行 CLI 子命令时也可以使用同一前缀。
+
+若希望在 PATH 中使用便携桌面包的 CLI，可将 AppImage 安装为 `lumo`。如果同一账户也安装了独立 Server，请先用 `command -v lumo` 核对所用入口。
+
+```sh
+install -D -m 755 ./FILE.AppImage ~/.local/bin/lumo
+export PATH="$HOME/.local/bin:$PATH"
+lumo --help
+```
+
+独立 Server 的 `.deb` 包包含 systemd 用户服务，可在 Ubuntu 24.04 或兼容系统上用 `apt` 安装。以下示例均使用实际下载的文件名。
+
+```sh
+sudo apt install ./lumo-server_VERSION_ARCH.deb
+lumo host start
+lumo host status --json
+```
+
+若下载的是 `tar.gz`，将示例文件名替换为实际下载的文件名。
+
+```sh
+tar -xzf lumo-server_VERSION_ARCH.tar.gz
+install -D -m 755 lumo ~/.local/bin/lumo
+export PATH="$HOME/.local/bin:$PATH"
+lumo --version
+```
+
+### 启动、提交任务与查看状态 <!-- commands -->
+
+`0.4.0-beta` 使用 `lumo connect` 检查连接，用 `lumo chat --project .` 进入会话。以下示例中的无参数交互、`connect --session` 和 `connect --status` 从 `0.4.1-beta` 开始支持。
+
+`lumo` 在当前目录进入终端会话，按需启动后台 Host。`lumo connect` 进入已运行的本机 Host。会话内输入 `/help` 查看命令，`/sessions` 查看可恢复的会话，`/exit` 退出终端交互。Host 会继续运行。只启动后台服务时，使用 `lumo host start`。Linux 独立 Server 也可通过已配对的桌面、手机客户端操作。
+
+```sh
+lumo host start
+lumo connect                # 打开终端会话，输入 /exit 返回命令行
+lumo connect --status       # 检查连接并退出
+lumo host status --json     # 查看 PID 和窗口状态
+lumo run --help
+lumo run --project /srv/repos/app --agent codex --json "总结项目 README"
+lumo host stop
+```
+
+![终端实测的 Headless Host 启动、状态与停止命令](assets/user-guide/headless-cli.png)
+
+`host status --json` 和 `connect --json` 返回版本、进程 ID、工作台准备状态和窗口可见性。`lumo serve` 在当前终端运行服务，已有实例时显示状态。`run` 会登记尚未加入的本机项目目录，默认等待任务进入完成、失败或待审批等状态，再返回任务记录。读取 `status` 和 `result` 判断结果。加 `--follow false --json` 可立即取得包含 `sessionId`、`runId` 的提交回执。
+
+先在执行机器安装或配置 Agent。独立 Server 可运行 `lumo host agent discover`，查找同一系统账户的 PATH 中已安装的 Codex 和 Claude Code。CLI 的 `--agent` 选择执行器，省略时使用 Host 返回的首个 Agent。模型默认沿用执行器配置，可用 `--model` 指定原生模型 ID，或用 `--profile` 选择已保存的自定义模型。`lumo host catalog` 列出项目、Agent 和自定义模型配置的 ID。
+
+`lumo host composer --workspace PROJECT_ID --agent AGENT_ID` 列出该项目的自定义命令和可引用项。提交任务时可直接输入 `/命令 参数`，重复使用 `--resource` 引用已保存的规则、Skill、知识库或 MCP，也可用 `--role` 指定一个已保存的角色，并沿用该角色的执行器和模型配置。
+
+Host 会重新扫描项目和共享资源目录，并保留已保存资源的启停状态。CLI 可用 `--resource file:README.md` 引用项目文件，或用 `--resource directory:docs` 引用目录。手机端通过 `@` 选择这些引用，文件会按桌面附件的方式复制到会话资料目录。手机可使用原有的引用和附件按钮发送内容。
+
+### 多轮终端会话与持续任务 <!-- conversations -->
+
+```sh
+lumo chat --project /srv/repos/app --agent codex
+lumo host sessions --json
+lumo host tasks --json
+lumo chat --session SESSION_ID
+lumo run --session SESSION_ID --model MODEL_ID "继续验收"
+lumo host history SESSION_ID
+```
+
+`chat` 是逐行交互式终端会话。输入 `/help` 查看命令，`/new` 新建会话，`/open SESSION_ID` 恢复会话，`/model` 查看模型列表，`/model MODEL_ID` 切换原生模型，`/model default` 恢复默认，`/profile PROFILE_ID` 选用自定义模型，`/account` 和 `/effort` 可调整账号与思考深度。用 `/refs` 查看引用和项目命令，`/use 引用ID` 为下一条消息添加引用。任务等待审批时，先用 `/status` 查看具体审批 ID，再用 `/approve APPROVAL_ID yes` 或 `no` 回应。
+
+`/goal 目标` 创建单 Agent 持续目标，`/loop 5m 任务` 创建定时循环（10 秒至 24 小时）。循环提交后立即返回回执。用 `lumo host task-status RUN_ID` 查询状态，用 `lumo host cancel TASK_ID` 暂停、`lumo host resume TASK_ID` 继续，`lumo host end TASK_ID` 结束持续任务。在 `chat` 中可用 `/cancel`、`/resume`、`/end`。
+
+### 管家和角色协作 <!-- execution-modes -->
+
+```sh
+lumo run --project /srv/repos/app --mode assistant "整理待办并派发项目任务"
+lumo run --project /srv/repos/app --mode team "安排开发和独立复核"
+lumo host work SESSION_ID
+lumo host guide TASK_ID "补充验收要求"
+```
+
+桌面运行时和独立 Server 均支持管家委派与角色协作，使用执行端已保存的模型、Agent 与角色配置。手机通过底栏「管家」进入管家会话，通过会话模式菜单选择「单 Agent」或「角色协作」。消息、模型切换、子任务、团队阶段和审批都通过原有会话交互。CLI 提交的任务也可通过本机终端审批。
+
+配对后，在桌面「定时任务」选择 Server，或在手机「任务 → 定时任务」创建计划。计划按 Server 的本地时区运行，关闭客户端后仍会执行。执行结果可在计划详情中查看，也可以把后续工作提案送到任务收件箱。
+
+### 在 Linux 服务器上常驻 <!-- systemd -->
+
+安装 Lumo Server DEB 后，以拥有项目和 Agent 配置的普通用户运行以下命令。使用 `systemctl --user stop lumo-headless-host.service` 停止服务。
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now lumo-headless-host.service
+lumo host status --json
+journalctl --user -u lumo-headless-host.service -f
+```
+
+如需在退出 SSH 后继续运行，并随系统启动，请让管理员为该账户执行 `sudo loginctl enable-linger 用户名`。
+
+### 从客户端连接后台 Host <!-- remote -->
+
+Linux 独立 Server 可在终端运行 `lumo host pair create --kind desktop --server https://your-lumo-service.example`，在操作端的「添加电脑」粘贴配对码。手机使用 `--kind mobile --json` 生成邀请，打开返回的 `link` 或扫描包含该链接的二维码。客户端打开邀请后，在 Server 运行 `lumo host pair approve INVITATION_ID` 确认。
+
+首次配对时，在执行电脑打开「设置 → 设备与协作」，开启「允许远程协作」。手机扫描「移动端连接」中的二维码。另一台电脑可在「电脑连接与协作 → 电脑配对」复制目标端配对串，再到操作端点「添加电脑」粘贴。两种方式都需要在执行电脑上确认首次配对。
+
+配对后，执行电脑只需保持 Lumo 运行。客户端通过原有中继连接同一台电脑，照常选择或添加项目、打开会话、发送消息、处理审批和查看成果。窗口隐藏时，远程会话继续运行。实际桌面控屏仍由设备的图形会话和授权设置决定。
+
+- [手机和电脑配对](https://lumo.org.cn/docs/guide/mobile)
+- [多电脑协作](https://lumo.org.cn/docs/guide/multi-computer)
+
 <!-- chapter: workbench -->
 ## 项目、会话与成果
 <!-- keywords: 工作台 目录 文件 导入 历史 附件 预览 Office Word Excel PPT PDF 终端 浏览器 记忆 回退 撤销 -->

@@ -193,6 +193,9 @@ for line in sys.stdin:
     elif method=='session/read':
         reply(v,{'messages':[{'info':{'messageId':'answer','role':'assistant'},'parts':[{'type':'text','text':'allowed' if mode!='deny' else 'denied'}]}]});sys.exit(0)
     elif method in ('session/new','session/load'):
+        if mode=='hermes-busy':
+            send({'jsonrpc':'2.0','id':v['id'],'error':{'code':-32603,'message':'Internal error','data':{'details':'session_busy'}}})
+            continue
         acp_session_id=v['params'].get('sessionId','acp1')
         if mode=='cursor-auth' and not authenticated:
             send({'jsonrpc':'2.0','id':v['id'],'error':{'code':-32000,'message':'Authentication required'}});continue
@@ -227,6 +230,9 @@ for line in sys.stdin:
         reasoning_model=v['params']['modelId']
         reply(v,{})
     elif method in ('turn/start','session/prompt','session/send'):
+        if mode=='cline-empty':
+            reply(v,{'stopReason':'end_turn'})
+            continue
         if mode=='acp-owner-cancel':
             prompt_id=v['id']
             with open(os.environ['LUMO_QA_OWNER_STATE'],'w') as f:f.write('busy')
