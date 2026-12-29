@@ -1,7 +1,10 @@
 //! Restricted local execution identity, never returned to the WebView. Native
 //! boundaries live in the atomic done receipt; configurations are captured
 //! before ephemeral MCP/browser injection, not reconstructed from UI settings.
-use super::*;
+use super::failure;
+use crate::host_store::HostStore;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use crate::{engine::context::NativeBoundary, types::RunRequest};
 use serde_json::Value;
 mod identity;
@@ -199,23 +202,21 @@ fn load_checked(
 /// alone cannot prove that the original credential still belongs to that task.
 pub(super) fn validate_identity(store: &HostStore, run: &str, session: &str) -> Result<(), String> {
     let (document, _) = load_checked(store, run, session)?;
-    let request = document.request;
+    let mut request = document.request;
     let identity = document
         .identity
         .ok_or("此旧任务未记录账号与 CLI 身份，不能安全联合恢复。")?;
-    let key = request
-        .profile
-        .as_ref()
-        .map(|profile| {
-            let root = request
-                .state_root
-                .as_ref()
-                .and_then(|p| std::path::Path::new(p).parent())
-                .ok_or("原任务缺少模型凭据目录")?;
-            crate::storage::get_key(root, &profile.id)
-                .map_err(|_| "原任务的模型密钥不可用，未执行恢复。".to_string())
-        })
-        .transpose()?;
+    let key = if let Some(profile) = request.profile.as_mut() {
+        let root = request
+            .state_root
+            .as_ref()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .ok_or("原任务缺少模型凭据目录")?;
+        Some(crate::storage::load_model_credentials(root, profile)
+            .map_err(|_| "原任务的模型密钥不可用，未执行恢复。")?)
+    } else {
+        None
+    };
     identity::verify(&identity, &request, key.as_deref())
 }
 
@@ -282,7 +283,7 @@ pub(super) fn fixture_identity(request: &mut RunRequest) {
     std::fs::write(directory.join("auth.json"), br#"{"auth_mode":"chatgpt","tokens":{"account_id":"isolated-qa-account","access_token":"synthetic-token"}}"#).unwrap();
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -462,4 +463,13 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+pub(crate) fn schema(store: &HostStore) -> Result<(), String> {
+    store.connection()?.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_checkpoint_context (
+          run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+          fingerprint TEXT NOT NULL, document TEXT NOT NULL
+        );"
+    ).map_err(failure)
 }

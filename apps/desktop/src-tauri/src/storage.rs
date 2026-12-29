@@ -1,106 +1,64 @@
-use crate::types::Resource;
+use crate::{
+    credentials,
+    types::{Profile, Resource},
+};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
+    sync::Mutex,
 };
-pub fn get_key(root: &Path, id: &str) -> Result<String, String> {
-    crate::credentials::read(root, &format!("model:{id}"))?.ok_or("没有保存 API Key".into())
+pub(crate) fn model_credentials(root: &Path, id: &str) -> Result<credentials::Entry, String> {
+    credentials::read_entry(root, &format!("model:{id}"))?.ok_or("没有保存 API Key".into())
 }
+pub(crate) fn load_model_credentials(root: &Path, profile: &mut Profile) -> Result<String, String> {
+    let entry = model_credentials(root, &profile.id)?;
+    profile.headers = entry.headers;
+    Ok(entry.value)
+}
+#[cfg(test)]
 pub fn set_key(root: &Path, id: &str, key: &str) -> Result<(), String> {
-    crate::credentials::write(
-        root,
-        &format!("model:{id}"),
-        if key.is_empty() { None } else { Some(key) },
-    )
+    set_model_credentials(root, id, Some(key), None)
 }
-pub fn save(path: &Path, value: &Value) -> Result<(), String> {
-    prepare_save(path, value)?.commit(value)
+pub(crate) fn model_headers(root: &Path, id: &str) -> Result<BTreeMap<String, String>, String> {
+    Ok(credentials::read_entry(root, &format!("model:{id}"))?
+        .map(|entry| entry.headers)
+        .unwrap_or_default())
 }
+pub(crate) fn set_model_credentials(
+    root: &Path,
+    id: &str,
+    key: Option<&str>,
+    headers: Option<BTreeMap<String, String>>,
+) -> Result<(), String> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _write = WRITES.lock().map_err(|_| "模型凭据存储不可用")?;
+    let id = format!("model:{id}");
+    if key == Some("") {
+        return credentials::write_entry(root, &id, None);
+    }
+    let mut entry = if key.is_some() && headers.is_some() {
+        // A complete replacement can also repair a damaged credential file.
+        credentials::Entry::default()
+    } else {
+        credentials::read_entry(root, &id)?.unwrap_or_default()
+    };
+    if let Some(key) = key {
+        entry.value = key.into();
+    }
+    if let Some(headers) = headers {
+        crate::model_gateway::configured_headers(&headers)?;
+        entry.headers = headers;
+    }
+    if entry.value.is_empty() {
+        return Err("没有保存 API Key".into());
+    }
+    credentials::write_entry(root, &id, Some(&entry))
+}
+pub use crate::storage_files::{save, within};
+pub(crate) use crate::storage_files::{prepare_save, PreparedSave};
 
-pub(crate) struct PreparedSave {
-    temporary: PathBuf,
-    path: PathBuf,
-    written: fs::File,
-    committed: bool,
-}
-
-impl PreparedSave {
-    pub(crate) fn commit(mut self, value: &Value) -> Result<(), String> {
-        fs::rename(&self.temporary, &self.path).map_err(|e| e.to_string())?;
-        self.committed = true;
-        #[cfg(unix)]
-        if let Some(parent) = self.path.parent() {
-            fs::File::open(parent)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| format!("文件已替换，但目录同步失败，请重新载入后确认保存状态：{e}"))?;
-        }
-        // fstat the owned file after rename: rename can update ctime. A later
-        // atomic writer has a different inode, so remember still rejects it.
-        if let Ok(metadata) = self.written.metadata() {
-            crate::host_snapshot::remember_saved(&self.path, &metadata, value);
-            crate::plugin_authorization::remember(&self.path, &metadata, value);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PreparedSave {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.temporary);
-        }
-    }
-}
-
-pub(crate) fn prepare_save(path: &Path, value: &Value) -> Result<PreparedSave, String> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
-        if path.file_name().is_some_and(|name| name == "workspace.json") {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
-            serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-        } else {
-            let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
-        }
-        file.sync_all().map_err(|e| e.to_string())?;
-        let written = file;
-        Ok(PreparedSave { temporary: tmp.clone(), path: path.to_path_buf(), written, committed: false })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-pub fn within(root: &str, relative: &str) -> Result<PathBuf, String> {
-    let base = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let path = base.join(relative);
-    let resolved = fs::canonicalize(&path)
-        .or_else(|_| {
-            path.parent()
-                .map(fs::canonicalize)
-                .unwrap_or_else(|| Err(std::io::Error::other("无效路径")))
-                .map(|p| p.join(path.file_name().unwrap_or_default()))
-        })
-        .map_err(|e| e.to_string())?;
-    if !resolved.starts_with(&base) {
-        return Err("路径超出了已选择的工作区".into());
-    }
-    Ok(resolved)
-}
 pub fn read_text(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > crate::plugin_contract::contract().limits.asset_bytes as u64 {
@@ -110,7 +68,7 @@ pub fn read_text(path: &Path) -> Result<String, String> {
 }
 fn resource_label(path: &Path, kind: &str, content: &str) -> String {
     if kind == "knowledge" {
-        if let Some(name) = crate::knowledge::label(content) {
+        if let Some(name) = crate::knowledge_manifest::label(content) {
             return name;
         }
     }
@@ -255,7 +213,7 @@ pub fn scan(cwd: &str) -> Vec<Resource> {
                 let Ok(path) = within(cwd, &entry.path().to_string_lossy()) else { continue; };
                 if !skill_paths.insert(path.clone()) { continue; }
                 let Ok(content) = read_text(&path) else { continue; };
-                let name = crate::skills::metadata(&content).ok().and_then(|metadata| metadata.0)
+                let name = crate::skill_metadata::metadata(&content).ok().and_then(|metadata| metadata.0)
                     .unwrap_or_else(|| path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into());
                 result.push(Resource {
                     id: path.to_string_lossy().into(), name, kind: "skill".into(),
@@ -269,6 +227,10 @@ pub fn scan(cwd: &str) -> Vec<Resource> {
     result.dedup_by(|a, b| a.path == b.path);
     result
 }
+#[cfg(feature = "desktop")]
+mod plugin_storage {
+use super::*;
+
 fn plugin_icon_extension(path: &str) -> Result<&str, String> {
     if path.is_empty()
         || !Path::new(path)
@@ -561,6 +523,57 @@ pub(crate) fn validate_plugin_compatibility(manifest: &Value) -> Result<(), Stri
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_headers_are_private_and_survive_credential_updates() {
+        let root = std::env::temp_dir().join(format!("lumo-model-headers-{}", uuid::Uuid::new_v4()));
+        let mut profile: Profile = serde_json::from_value(json!({
+            "id":"model","name":"Model","protocol":"openai","model":"test",
+            "baseUrl":"https://example.test/v1","hasKey":true
+        })).unwrap();
+        assert!(profile.headers.is_empty());
+        assert!(model_headers(&root, &profile.id).unwrap().is_empty());
+        credentials::write(&root, "model:model", Some("legacy-key")).unwrap();
+        assert_eq!(load_model_credentials(&root, &mut profile).unwrap(), "legacy-key");
+        assert!(profile.headers.is_empty());
+
+        let configured = BTreeMap::from([
+            ("X-Api-Key".into(), "fixture-private-header".into()),
+            ("User-Agent".into(), "fixture-user-agent".into()),
+        ]);
+        set_model_credentials(&root, &profile.id, None, Some(configured.clone())).unwrap();
+        assert_eq!(load_model_credentials(&root, &mut profile).unwrap(), "legacy-key");
+        assert_eq!(profile.headers, configured);
+        assert_eq!(model_headers(&root, &profile.id).unwrap(), configured);
+        assert_eq!(credentials::read(&root, "model:model").unwrap().as_deref(), Some("legacy-key"));
+        let wire = serde_json::to_value(&profile).unwrap();
+        let round_trip: Profile = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(round_trip.headers, configured);
+        assert!(!format!("{profile:?}").contains("fixture-private-header"));
+
+        let execution: crate::types::RunRequest = serde_json::from_value(json!({
+            "runId":"run","sessionId":"session","cwd":"/tmp","prompt":"test",
+            "agent":{"id":"codex","name":"Codex","command":"codex","args":[],"protocol":"codex"},
+            "profile":wire,
+        })).unwrap();
+        let snapshot = serde_json::to_value(&execution).unwrap();
+        assert!(snapshot["profile"].get("headers").is_none());
+        assert_eq!(snapshot["profile"]["id"], "model");
+        assert!(set_model_credentials(&root, &profile.id, Some("new-key"), Some(BTreeMap::from([
+            ("invalid header name".into(), "hidden-value".into())
+        ]))).is_err());
+        assert_eq!(load_model_credentials(&root, &mut profile).unwrap(), "legacy-key");
+        assert_eq!(profile.headers, configured);
+
+        set_model_credentials(&root, &profile.id, Some("new-key"), Some(BTreeMap::new())).unwrap();
+        assert_eq!(load_model_credentials(&root, &mut profile).unwrap(), "new-key");
+        assert!(profile.headers.is_empty());
+        set_model_credentials(&root, &profile.id, None, Some(configured)).unwrap();
+        set_model_credentials(&root, &profile.id, Some(""), None).unwrap();
+        assert!(model_credentials(&root, &profile.id).is_err());
+        assert!(model_headers(&root, &profile.id).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn finds_nested_project_skills_and_standard_mcp_locations() {
         let root = std::env::temp_dir().join(format!("lumo-resource-scan-{}", uuid::Uuid::new_v4()));
@@ -856,3 +869,7 @@ mod deferred_plugin_tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+}
+#[cfg(feature = "desktop")]
+pub use plugin_storage::*;

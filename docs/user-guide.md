@@ -29,33 +29,24 @@
 
 ### 桌面 Agent 与独立 CLI <!-- desktop-agents -->
 
-**Cline 与 Hermes Agent 桌面版**。macOS 上默认配置会先查找已有独立 CLI；没有时，会检查 `~/Applications` 和 `/Applications` 中的 `Cline.app`、`Hermes Agent.app`。兼容的桌面版可直接通过内置 ACP 入口连接，无需另外安装 CLI、Node.js 或 Python。Cline 还会检查 Windows 默认安装目录和 Linux 系统安装入口；这些平台的桌面包仍需对应系统实机验证。客户端放在其他目录时，可在「配置」中指定内置 Agent 的完整路径，保留原 ACP 参数；不要填写 GUI 主程序。
+先确认连接的是哪一种原生客户端，再选择模型与外部工具。Kimi Code 与 Kimi 聊天桌面版、Pi Roam 与 Pi (ACP) 使用不同入口和账号配置，不能互相代替。
 
-检测显示「桌面版 · 内置 Agent」表示 ACP 初始化通过。Lumo 沿用该 Agent 的本地账号和模型配置；先在客户端或「账号」中完成认证，再发消息验证模型访问。若桌面版仅支持远程服务、缺少内置组件或更新后不兼容，可直接点击「安装独立 CLI」。已配置的自定义命令和参数不会被桌面版自动替换。
+| 连接 | 准备方式 | MCP 与资源范围 |
+| --- | --- | --- |
+| Cline | 优先使用 `cline --acp`；macOS 也可复用 Cline 桌面包内置 CLI，在 Cline 中配置供应商账号 | 支持 stdio、Streamable HTTP、SSE；当前会话配置与原生配置合并，原文件不改写 |
+| Hermes Agent | 优先使用 `hermes acp`；macOS 兼容桌面包可复用内置入口，无需另装 Python | 按原生 ACP 声明提供资源能力，不能据此保证任意版本的全部 MCP 传输均已实测 |
+| Kimi Code | 使用官方 `kimi acp`，已有 `~/.kimi-code/bin/kimi` 时可直接检测；首次使用先完成 Code 登录 | 支持 stdio、HTTP、SSE MCP 和 Skill；这是独立 CLI 的能力，不代表 Kimi 聊天版的能力 |
+| Pi Roam | 打开官方桌面版并配置模型、保持默认本地服务运行；也可使用官方 `pi-roam` CLI | 当前私有会话支持 stdio、HTTP、SSE MCP，调用需经 Lumo 逐次确认 |
+| Pi (ACP) | 使用 `pi-acp` 适配器、官方 npm 安装的 Pi CLI 及 Node.js | 无自定义参数、无独立账号实例的兼容入口通过私有扩展注册会话级 MCP；自定义连接保留原行为 |
 
-部分 Agent 没有原生登录状态查询接口。管理页面会结合已保存的执行记录：使用默认原生账号成功完成对话后，显示「对话已验证」，重新检测或重启后仍能识别已有记录。此标识表示曾在 Lumo 中成功对话；模型发现、未完成任务、自定义 API 或其他账号的对话不会作为默认原生账号的验证依据。当前检测明确返回未登录、不可用或未安装时，优先显示检测结果。
+Cline 与 Hermes 默认配置会检查 macOS 的 `~/Applications` 和 `/Applications`。Cline 还提供 Windows 默认安装目录与 Linux 系统入口的候选发现，但这些平台的桌面包仍需对应系统实机验证。客户端安装在其他位置时，在「配置」中填写兼容 Agent 的完整路径和原协议参数，不要填写 GUI 主程序。已配置的自定义命令、参数和账号实例不会被自动替换。
 
-Cline 的 API Key 供应商配置从其 `data/settings/providers.json` 读取。有多个已保存的 API Key 供应商时，模型菜单会分别读取各自的原生模型目录，并显示供应商名称，例如 `deepseek · DeepSeek V4 Pro`。选择模型后使用对应供应商的凭据；密钥仅传给 Agent 子进程，不复制到 Lumo 的 Agent 配置。手动配置的环境变量优先。默认供应商优先跟随明确指定或最近使用的记录；客户端没有写入最近使用记录时，使用唯一最近保存的供应商配置，缺少时间或时间相同则需要明确选择。
+Cline 的模型菜单按原生供应商显示模型，使用所选供应商的凭据；密钥仅传给 Agent 子进程，不复制到 Lumo 配置。修改供应商后重新检测并刷新模型；已有会话的旧模型选择需要重新确认。模型目录、额度和访问权限由原生客户端及供应商决定，详见 [Cline 指南](https://github.com/bubugx/lumo/blob/main/docs/agents/cline.md)。
 
-在 Cline 中新增或修改供应商后，点击 Lumo 的「重新检测」会清除旧模型缓存；也可在模型菜单中手动刷新。已有会话保存的旧模型选择需要从刷新后的菜单中重新选定带供应商名称的模型，避免模型同名时使用其他供应商的凭据。模型列表由 Cline 提供，模型额度与访问权限仍由供应商决定；没有输出的异常结束会提示检查模型与运行日志。
+Pi Roam 与 Pi (ACP) 的 MCP 路径各自独立，不修改全局 MCP 或登录配置。Pi Roam 的原生工具交互由 Pi Roam 管理，Lumo 注入的 MCP 则由 Lumo 确认；关闭 Lumo 连接会清理自身的临时 MCP，不停止共享后台。具体支持版本和已测路径见 [Pi Roam 指南](https://github.com/bubugx/lumo/blob/main/docs/agents/pi-roam.md)及 [Pi (ACP) 指南](https://github.com/bubugx/lumo/blob/main/docs/agents/pi-acp.md)。
 
-Cline 可使用 Lumo 中启用的 MCP，支持 stdio、Streamable HTTP 和 SSE。桌面内置 CLI 与独立 CLI 均通过 `--acp` 接入；Lumo 在启动前将当前会话的 MCP 合并到进程专属配置，并使用 Cline 本地会话后端，避免已有 Cline Hub 忽略新配置。原生 MCP 配置保留，同名服务以 Lumo 当前配置为准，原文件不被改写。配置变更在下一轮重新建立连接时生效，连接退出后删除临时文件；原生 MCP 设置变化也会使空闲连接失效。MCP 调用继续遵循 Lumo 的工具审批设置。
+检测成功只表示找到兼容入口，不能替代登录或真实模型验收。先在对应客户端完成账号配置，再发送短消息验证；需要 MCP 时还应确认实际工具回执。已有 macOS 账号的实测结果不代表其他账号、客户端版本或系统都已通过。缺少兼容运行时时按安装管理提示处理；安装工具与登录账号是两个步骤。
 
-停止 ACP 任务时，Lumo 会先向 Agent 发送取消通知，短暂等待后台任务结束后再关闭连接。若 Hermes 仍报告上一轮任务忙碌，界面会提示在 Hermes 中确认任务已停止，或新建会话。
-
-**Kimi 聊天桌面版**。macOS 上可直接识别 `~/Applications/Kimi.app` 和 `/Applications/Kimi.app`，复用安装包自带的本地 Agent 与现有登录，无需额外安装 Kimi Code CLI 或 Node.js。请先在 Kimi 中登录并打开一次本地 Agent，然后在 Lumo 点击「重新检测」并刷新模型。模型菜单读取 Kimi 自己的配置，支持文本对话、思考深度、原生续聊、取消和工具操作的逐次权限确认。Lumo 的会话状态独立保存，不会接管 Kimi 应用中正在进行的对话；账号切换请在 Kimi 中完成，随后重新检测。当前已验证 Kimi 3.2.35；此聊天连接不支持自定义 MCP 服务器。若当前会话包含自定义 MCP，Lumo 会提示切换到 Kimi Code。普通文本、Skill 和 Kimi 原生工具仍可使用。
-
-**Kimi Code**。Kimi Code 是独立于 Kimi 聊天版的开发者 Agent。Lumo 会优先使用本机已有的官方 `kimi` CLI（包括 `~/.kimi-code/bin/kimi`），通过 `kimi acp` 连接；没有时可在「安装管理」中安装官方 Kimi Code CLI，支持官方安装脚本、npm 隔离安装和 Homebrew。Kimi Code 的 ACP 声明支持 MCP，Lumo 会传入 stdio、HTTP/SSE MCP，并继续提供 Skill 的显式选择和目录发现。首次使用需要在 Kimi Code 中完成登录；未登录时会显示认证提示，不会误报为 MCP 配置失败。
-
-**Pi Roam**。官方桌面版使用单独的「Pi Roam」连接，与「Pi (ACP)」分别显示。macOS 上会检测 `~/Applications/Pi Roam.app` 和 `/Applications/Pi Roam.app`；也可使用 PATH 中的官方 `pi-roam` CLI，Lumo 会从 `paths --json` 定位其 Node 与原生本地服务，无需安装 `pi-acp`。先打开 Pi Roam，在其中配置模型并保持默认本地服务运行，再回到 Lumo 重新检测和刷新模型。当前支持 Pi Roam 1.10.x 和 1.12.x 的默认本地实例，已验证版本为 1.10.0 和 1.12.0。
-
-Lumo 读取 Pi Roam 原生模型目录及默认选择，首次发送文本时在所选工作目录创建独立的私有会话，支持原生工具状态、停止和重启连接后的历史续聊。模型凭据留在 Pi Roam 中；Lumo 关闭连接会注销自身临时登录，不会退出 Pi Roam 桌面端或停止共享后台。工具权限和原生交互继续由 Pi Roam 管理，需要确认时请在 Pi Roam 中处理。Lumo 会把当前会话的 MCP 注册到该私有会话，支持 stdio、Streamable HTTP 和旧服务的 SSE 转接；每次 MCP 工具调用先经过 Lumo 的逐次权限确认。临时 MCP 连接和 Pi 原生 MCP 对象随 Lumo 连接关闭清理，不修改用户全局 MCP 配置。已保存的 Pi (ACP) 和自定义连接不会被替换。
-
-**Pi (ACP)、oh-my-pi 与独立 Kimi Code**。Pi (ACP) 需要独立的 `pi-acp` 适配器及 Pi CLI。默认 `pi-acp` 入口会通过 Pi 官方扩展注册当前会话的 MCP，并把工具确认转成 ACP 权限请求；Pi 的全局 `mcp.json` 与登录文件不被修改。oh-my-pi 使用官方独立 `omp` 程序的 `acp` 子命令，无需 Bun。独立 Kimi Code CLI 使用 `kimi acp`，支持识别官方安装目录 `~/.kimi-code/bin`，已有独立 CLI 时仍优先使用。Kimi Code 桌面应用与 Kimi 聊天版使用不同后台和登录目录。
-
-首次设置的 Agent 列表和执行工具下拉菜单会列出已发现的桌面安装。Pi Roam、缺少本地 Agent 的旧版 Kimi 等没有兼容入口的安装显示「已找到桌面版 · 需要连接组件」和具体说明；补齐组件前不能开始任务，也不会触发模型发现。支持独立 CLI 的 Agent 可从管理页面安装独立 CLI 或手动配置兼容入口；Pi Roam 请按提示打开官方桌面版并启动本地服务。
-
-不同工具和系统提供的安装方式不同。缺少依赖时界面会说明原因；安装 CLI 与登录账号是两个步骤，安装完成后按提示检查登录状态。已在其他终端安装的 CLI 可以重新检测，无需重复安装。
 ### 调整语言与外观 <!-- appearance -->
 
 打开桌面端「设置 → 通用」。在「界面语言」中选择简体中文、English 或跟随系统，在「外观」中选择亮色、暗色或跟随系统。切换界面语言会保留原来的会话内容。
@@ -90,6 +81,136 @@ Lumo 读取 Pi Roam 原生模型目录及默认选择，首次发送文本时在
 *执行结束后可从会话里的成果入口查看文件，右侧是实际文件的预览。*
 
 核对文件内容和保存位置，需要改动时在原会话告诉 Agent 要改哪些条目。体验示例可直接点「打开成果」或「打开所在目录」。点击开始后会使用所选供应商的额度。
+
+<!-- chapter: headless -->
+## Headless Host 与命令行
+<!-- keywords: Linux 安装 Headless Host CLI 终端 无界面 systemd Ubuntu Debian Fedora AppImage 命令 模型切换 远程配对 -->
+
+Lumo 对同一个数据目录只启动一个实例。你可以打开桌面窗口，也可以在服务器上让它在后台常驻。项目、会话、任务队列、Agent 和模型配置由同一个实例管理。已配对手机和其他电脑使用原来的入口。
+
+### 安装 CLI <!-- install-cli -->
+
+Headless CLI 从 `0.4.0-beta` 开始随桌面包提供。先运行 `lumo --version` 和 `lumo --help` 确认安装版本及 `host`、`connect` 命令。[下载 Headless CLI 预览版](https://lumo.org.cn/download?channel=beta)
+
+- **macOS** 将 Lumo 安装到「应用程序」，打开一次以注册 `~/.local/bin/lumo`，然后重新打开终端。用 `type -a lumo` 确认 PATH 中先找到哪个版本，也可直接运行 `/Applications/Lumo.app/Contents/MacOS/lumo`。
+- **Windows** 安装器会自动为当前用户注册 `lumo`。安装完成后，从开始菜单重新打开 PowerShell 或命令提示符，用 `where.exe lumo` 确认入口。也可直接运行安装目录中的 `cli\lumo.exe`。
+- **Linux** 运行 `uname -m` 查看架构，`x86_64` 选 x86-64，`aarch64` 选 ARM64。在图形桌面上使用 AppImage，无桌面环境使用独立 Server。两者均以 Ubuntu 24.04 为兼容基线，Server 需要 glibc 2.39 或更新版本。[Linux 下载页](https://lumo.org.cn/download?platform=linux-x64) · [Linux Server 指南](headless-host-linux.md)
+
+在 Linux 图形会话中，用下载的文件名替换 `FILE.AppImage`。省略参数会打开桌面。在本章后续命令中，可用 AppImage 文件路径代替 `lumo`。
+
+```sh
+chmod +x ./FILE.AppImage
+./FILE.AppImage
+# 在另一个终端连接桌面实例
+./FILE.AppImage --help
+./FILE.AppImage connect
+./FILE.AppImage host status --json
+```
+
+如果系统缺少 FUSE，可以用 `APPIMAGE_EXTRACT_AND_RUN=1 ./FILE.AppImage` 解包启动。运行 CLI 子命令时也可以使用同一前缀。
+
+若希望在 PATH 中使用便携桌面包的 CLI，可将 AppImage 安装为 `lumo`。如果同一账户也安装了独立 Server，请先用 `command -v lumo` 核对所用入口。
+
+```sh
+install -D -m 755 ./FILE.AppImage ~/.local/bin/lumo
+export PATH="$HOME/.local/bin:$PATH"
+lumo --help
+```
+
+独立 Server 的 `.deb` 包包含 systemd 用户服务，可在 Ubuntu 24.04 或兼容系统上用 `apt` 安装。以下示例均使用实际下载的文件名。
+
+```sh
+sudo apt install ./lumo-server_VERSION_ARCH.deb
+lumo host start
+lumo host status --json
+```
+
+若下载的是 `tar.gz`，将示例文件名替换为实际下载的文件名。
+
+```sh
+tar -xzf lumo-server_VERSION_ARCH.tar.gz
+install -D -m 755 lumo ~/.local/bin/lumo
+export PATH="$HOME/.local/bin:$PATH"
+lumo --version
+```
+
+### 启动、提交任务与查看状态 <!-- commands -->
+
+`0.4.0-beta` 使用 `lumo connect` 检查连接，用 `lumo chat --project .` 进入会话。以下示例中的无参数交互、`connect --session` 和 `connect --status` 从 `0.4.1-beta` 开始支持。
+
+`lumo` 在当前目录进入终端会话，按需启动后台 Host。`lumo connect` 进入已运行的本机 Host。会话内输入 `/help` 查看命令，`/sessions` 查看可恢复的会话，`/exit` 退出终端交互。Host 会继续运行。只启动后台服务时，使用 `lumo host start`。Linux 独立 Server 也可通过已配对的桌面、手机客户端操作。
+
+```sh
+lumo host start
+lumo connect                # 打开终端会话，输入 /exit 返回命令行
+lumo connect --status       # 检查连接并退出
+lumo host status --json     # 查看 PID 和窗口状态
+lumo run --help
+lumo run --project /srv/repos/app --agent codex --json "总结项目 README"
+lumo host stop
+```
+
+![终端实测的 Headless Host 启动、状态与停止命令](assets/user-guide/headless-cli.png)
+
+`host status --json` 和 `connect --json` 返回版本、进程 ID、工作台准备状态和窗口可见性。`lumo serve` 在当前终端运行服务，已有实例时显示状态。`run` 会登记尚未加入的本机项目目录，默认等待任务进入完成、失败或待审批等状态，再返回任务记录。读取 `status` 和 `result` 判断结果。加 `--follow false --json` 可立即取得包含 `sessionId`、`runId` 的提交回执。
+
+先在执行机器安装或配置 Agent。独立 Server 可运行 `lumo host agent discover`，查找同一系统账户的 PATH 中已安装的 Codex 和 Claude Code。CLI 的 `--agent` 选择执行器，省略时使用 Host 返回的首个 Agent。模型默认沿用执行器配置，可用 `--model` 指定原生模型 ID，或用 `--profile` 选择已保存的自定义模型。`lumo host catalog` 列出项目、Agent 和自定义模型配置的 ID。
+
+`lumo host composer --workspace PROJECT_ID --agent AGENT_ID` 列出该项目的自定义命令和可引用项。提交任务时可直接输入 `/命令 参数`，重复使用 `--resource` 引用已保存的规则、Skill、知识库或 MCP，也可用 `--role` 指定一个已保存的角色，并沿用该角色的执行器和模型配置。
+
+Host 会重新扫描项目和共享资源目录，并保留已保存资源的启停状态。CLI 可用 `--resource file:README.md` 引用项目文件，或用 `--resource directory:docs` 引用目录。手机端通过 `@` 选择这些引用，文件会按桌面附件的方式复制到会话资料目录。手机可使用原有的引用和附件按钮发送内容。
+
+### 多轮终端会话与持续任务 <!-- conversations -->
+
+```sh
+lumo chat --project /srv/repos/app --agent codex
+lumo host sessions --json
+lumo host tasks --json
+lumo chat --session SESSION_ID
+lumo run --session SESSION_ID --model MODEL_ID "继续验收"
+lumo host history SESSION_ID
+```
+
+`chat` 是逐行交互式终端会话。输入 `/help` 查看命令，`/new` 新建会话，`/open SESSION_ID` 恢复会话，`/model` 查看模型列表，`/model MODEL_ID` 切换原生模型，`/model default` 恢复默认，`/profile PROFILE_ID` 选用自定义模型，`/account` 和 `/effort` 可调整账号与思考深度。用 `/refs` 查看引用和项目命令，`/use 引用ID` 为下一条消息添加引用。任务等待审批时，先用 `/status` 查看具体审批 ID，再用 `/approve APPROVAL_ID yes` 或 `no` 回应。
+
+`/goal 目标` 创建单 Agent 持续目标，`/loop 5m 任务` 创建定时循环（10 秒至 24 小时）。循环提交后立即返回回执。用 `lumo host task-status RUN_ID` 查询状态，用 `lumo host cancel TASK_ID` 暂停、`lumo host resume TASK_ID` 继续，`lumo host end TASK_ID` 结束持续任务。在 `chat` 中可用 `/cancel`、`/resume`、`/end`。
+
+### 管家和角色协作 <!-- execution-modes -->
+
+```sh
+lumo run --project /srv/repos/app --mode assistant "整理待办并派发项目任务"
+lumo run --project /srv/repos/app --mode team "安排开发和独立复核"
+lumo host work SESSION_ID
+lumo host guide TASK_ID "补充验收要求"
+```
+
+桌面运行时和独立 Server 均支持管家委派与角色协作，使用执行端已保存的模型、Agent 与角色配置。手机通过底栏「管家」进入管家会话，通过会话模式菜单选择「单 Agent」或「角色协作」。消息、模型切换、子任务、团队阶段和审批都通过原有会话交互。CLI 提交的任务也可通过本机终端审批。
+
+配对后，在桌面「定时任务」选择 Server，或在手机「任务 → 定时任务」创建计划。计划按 Server 的本地时区运行，关闭客户端后仍会执行。执行结果可在计划详情中查看，也可以把后续工作提案送到任务收件箱。
+
+### 在 Linux 服务器上常驻 <!-- systemd -->
+
+安装 Lumo Server DEB 后，以拥有项目和 Agent 配置的普通用户运行以下命令。使用 `systemctl --user stop lumo-headless-host.service` 停止服务。
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now lumo-headless-host.service
+lumo host status --json
+journalctl --user -u lumo-headless-host.service -f
+```
+
+如需在退出 SSH 后继续运行，并随系统启动，请让管理员为该账户执行 `sudo loginctl enable-linger 用户名`。
+
+### 从客户端连接后台 Host <!-- remote -->
+
+Linux 独立 Server 可在终端运行 `lumo host pair create --kind desktop --server https://your-lumo-service.example`，在操作端的「添加电脑」粘贴配对码。手机使用 `--kind mobile --json` 生成邀请，打开返回的 `link` 或扫描包含该链接的二维码。客户端打开邀请后，在 Server 运行 `lumo host pair approve INVITATION_ID` 确认。
+
+首次配对时，在执行电脑打开「设置 → 设备与协作」，开启「允许远程协作」。手机扫描「移动端连接」中的二维码。另一台电脑可在「电脑连接与协作 → 电脑配对」复制目标端配对串，再到操作端点「添加电脑」粘贴。两种方式都需要在执行电脑上确认首次配对。
+
+配对后，执行电脑只需保持 Lumo 运行。客户端通过原有中继连接同一台电脑，照常选择或添加项目、打开会话、发送消息、处理审批和查看成果。窗口隐藏时，远程会话继续运行。实际桌面控屏仍由设备的图形会话和授权设置决定。
+
+- [手机和电脑配对](https://lumo.org.cn/docs/guide/mobile)
+- [多电脑协作](https://lumo.org.cn/docs/guide/multi-computer)
 
 <!-- chapter: workbench -->
 ## 项目、会话与成果

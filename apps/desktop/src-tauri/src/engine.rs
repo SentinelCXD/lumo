@@ -10,6 +10,7 @@ use std::{
         Arc, OnceLock,
     },
 };
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -18,14 +19,18 @@ use tokio::{
     time::{timeout, Duration},
 };
 
+#[path = "engine_cline.rs"]
+mod cline;
 #[path = "provider_context.rs"]
 pub(crate) mod context;
 #[path = "providers/mod.rs"]
 mod providers;
+#[cfg(feature = "desktop")]
 #[path = "skydive_apps.rs"]
 pub(crate) mod skydive_apps;
 #[path = "skydive_direct.rs"]
 pub(crate) mod skydive_direct;
+#[cfg(feature = "desktop")]
 #[path = "skydive_warm.rs"]
 pub(crate) mod skydive_warm;
 #[path = "engine_history.rs"]
@@ -105,10 +110,12 @@ pub struct Process {
     pub permission_mode: Mutex<PermissionMode>,
     sink: EventSink,
     secrets: Vec<String>,
+    model_header_secrets: Vec<String>,
     finishing: AtomicBool,
     finalizer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     driver_started: AtomicBool,
     acp_prompt_started: AtomicBool,
+    acp_output_received: AtomicBool,
     acp_cancel_sent: AtomicBool,
     acp_prompt_warning: std::sync::Mutex<Option<String>>,
     driver_done: watch::Sender<bool>,
@@ -116,6 +123,7 @@ pub struct Process {
     previous: Mutex<std::collections::HashSet<String>>,
     event_ids: Mutex<std::collections::HashSet<String>>,
     codex_message_phases: std::sync::Mutex<HashMap<String, String>>,
+    codex_file_previews: std::sync::Mutex<providers::codex_files::Previews>,
     claude_streams: Mutex<HashMap<String, providers::ClaudeStream>>,
     pub done: watch::Sender<bool>,
     pub approvals: Mutex<HashMap<String, Value>>,
@@ -264,6 +272,22 @@ impl Process {
         if let Some(output) = output {
             for secret in &self.secrets {
                 redact(output, secret);
+            }
+        }
+        let model_output = match kind {
+            "log" => data.get_mut("text"),
+            "done" => data.get_mut("error"),
+            "error" | "notice" => Some(&mut data),
+            _ => None,
+        };
+        if let Some(output) = model_output {
+            for secret in &self.model_header_secrets {
+                redact(output, secret);
+            }
+        }
+        if kind == "log" {
+            if let Some(text) = data["text"].as_str() {
+                data["text"] = json!(text.chars().take(4000).collect::<String>());
             }
         }
         let event = AgentEvent {
@@ -574,6 +598,20 @@ impl Process {
     }
 }
 pub async fn discover_models(
+    agent: Agent,
+    cwd: String,
+    path: String,
+    state_root: Option<String>,
+    reasoning_model: Option<String>,
+) -> Result<Vec<Value>, String> {
+    if let Some(catalog) =
+        crate::desktop_agents::cline::catalog(&agent, Some(std::path::Path::new(&cwd)))?
+    {
+        return cline::discover(agent, cwd, path, state_root, reasoning_model, catalog).await;
+    }
+    discover_models_single(agent, cwd, path, state_root, reasoning_model).await
+}
+async fn discover_models_single(
     mut agent: Agent,
     cwd: String,
     path: String,
@@ -645,6 +683,13 @@ pub async fn read_quota(
     p.stop_probe().await;
     result
 }
+#[derive(Default)]
+pub(crate) struct LaunchServices {
+    pub(crate) app: Option<crate::worker_host::Host>,
+    pub(crate) diagnostics: Option<crate::diagnostics::Diagnostics>,
+}
+
+#[cfg(feature = "desktop")]
 pub async fn launch(
     app: AppHandle,
     req: RunRequest,
@@ -654,74 +699,91 @@ pub async fn launch(
     native_context: Option<Arc<dyn context::NativeContext>>,
     mode: LaunchMode,
 ) -> Result<Arc<Process>, String> {
-    let (publisher, mut failed) = crate::host_events::for_app(app.clone(), store.clone());
+    let publish = crate::host_events::app_publication(app.clone(), store.clone());
+    let services = LaunchServices {
+        diagnostics: app.try_state::<crate::diagnostics::Diagnostics>()
+            .map(|diagnostics| diagnostics.inner().clone()),
+        app: Some(app.clone()),
+    };
+    launch_durable(req, key, path, store, native_context, mode, services, publish, move |event| {
+        let _ = app.emit("host-stream-failure", event);
+    }).await
+}
+
+pub(crate) async fn launch_durable(
+    req: RunRequest,
+    key: Option<String>,
+    path: String,
+    store: crate::host_store::HostStore,
+    native_context: Option<Arc<dyn context::NativeContext>>,
+    mode: LaunchMode,
+    services: LaunchServices,
+    publish: crate::host_events::Publish,
+    on_failure: impl Fn(AgentEvent) + Send + 'static,
+) -> Result<Arc<Process>, String> {
+    let (publisher, mut failed) = crate::host_events::start(store.clone(), publish.clone());
     let drain = publisher.drain_handle();
+    let diagnostics = services.diagnostics.clone();
     let process = launch_context_mode(
-        req,
-        key,
-        path,
-        Arc::new(move |event| {
-            publisher.submit(event);
-        }),
-        Some(app.clone()),
-        true,
-        native_context,
-        mode,
-    )
-    .await?;
+        req, key, path, Arc::new(move |event| { publisher.submit(event); }),
+        services, true, native_context, mode,
+    ).await?;
     let running = process.clone();
     tokio::spawn(async move {
         if *failed.borrow() == 0 {
             let _ = failed.changed().await;
         }
         let failure = *failed.borrow();
-        if matches!(failure, 1 | 3 | 4 | 5 | 6 | 7) {
-            // Continuing without durable output would make recovery lie about
-            // which work ran. Stop the process and expose the storage failure.
-            let _ = running.cancel.send(true);
-            // This exceptional notification cannot use the failed durable
-            // stream itself. It never advances a replay cursor.
-            let reason = match failure {
-                3 => "执行输出积压超过本机处理队列容量，任务已停止；已保存的历史仍保留，可从当前位置恢复。",
-                4 => "Agent 返回的单条执行事件超过 8 MiB，任务已停止；请减少单次工具输出后恢复。",
-                5 => "本机执行数据库持续被占用，任务已停止；已保存的历史仍保留，等待其他写入完成后可恢复。",
-                6 => "本机磁盘空间不足，无法保存执行记录；任务已停止，请释放磁盘空间后恢复。",
-                7 => "本机执行记录目录不可写，任务已停止；请恢复 Lumo 数据目录的写入权限后恢复。",
-                _ => "本机执行记录写入失败，任务已停止；请检查磁盘空间、目录写入权限及数据库状态后恢复。",
-            };
-            app.state::<crate::diagnostics::Diagnostics>().outcome(match failure {3=>"host_event_queue_full",4=>"host_event_oversize",5=>"host_event_database_busy",6=>"host_event_disk_full",7=>"host_event_permission",_=>"host_event_store_failed"},std::time::Instant::now(),false);
-            // Do not release a logical slot while a failed executor may still
-            // be writing. Keep trying both exit confirmation and the terminal
-            // commit; a temporary storage outage must not strand a live receipt
-            // forever after the publisher's first recovery attempt fails.
-            while running.stop_and_wait().await.is_err() {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            drain.wait().await;
-            // Replay may still be applying earlier durable events in a client.
-            // Report the storage failure without closing the message early;
-            // only the ordered durable done event may seal its output.
-            let _=app.emit("host-stream-failure",AgentEvent{run_id:running.request.run_id.clone(),session_id:running.request.session_id.clone(),kind:"health".into(),data:json!({"state":"stopped_pending_record","detail":reason})});
-            crate::host_events::persist_terminal_for_app(app.clone(), store, AgentEvent {
-                run_id: running.request.run_id.clone(),
-                session_id: running.request.session_id.clone(),
-                kind: "done".into(),
-                data: json!({"status":"error", "error":reason}),
-            }).await;
-            app.state::<Arc<crate::host_queue_runtime::Runtime>>().changed.notify_waiters();
-            app.state::<Arc<crate::host_team_runtime::Runtime>>().changed.notify_waiters();
-            app.state::<Arc<crate::host_execution::Runtime>>().changed.notify_waiters();
+        let (operation, reason) = match failure {
+            3 => ("host_event_queue_full", "执行输出积压超过本机处理队列容量，任务已停止；已保存的历史仍保留，可从当前位置恢复。"),
+            4 => ("host_event_oversize", "Agent 返回的单条执行事件超过 8 MiB，任务已停止；请减少单次工具输出后恢复。"),
+            5 => ("host_event_database_busy", "本机执行数据库持续被占用，任务已停止；已保存的历史仍保留，等待其他写入完成后可恢复。"),
+            6 => ("host_event_disk_full", "本机磁盘空间不足，无法保存执行记录；任务已停止，请释放磁盘空间后恢复。"),
+            7 => ("host_event_permission", "本机执行记录目录不可写，任务已停止；请恢复 Lumo 数据目录的写入权限后恢复。"),
+            1 => ("host_event_store_failed", "本机执行记录写入失败，任务已停止；请检查磁盘空间、目录写入权限及数据库状态后恢复。"),
+            _ => return,
+        };
+        let _ = running.cancel.send(true);
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.outcome(operation, std::time::Instant::now(), false);
         }
+        // Keep the logical slot until the executor has exited and the outbox
+        // has drained. The transient notice never advances a client's cursor.
+        while running.stop_and_wait().await.is_err() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        drain.wait().await;
+        let run_id = running.request.run_id.clone();
+        let session_id = running.request.session_id.clone();
+        on_failure(AgentEvent {
+            run_id: run_id.clone(),
+            session_id: session_id.clone(),
+            kind: "health".into(),
+            data: json!({"state":"stopped_pending_record","detail":reason}),
+        });
+        let event = AgentEvent {
+            run_id,
+            session_id,
+            kind: "done".into(),
+            data: json!({"status":"error","error":reason}),
+        };
+        let records = crate::host_events::persist_terminal(store, event.clone()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            for record in records {
+                publish(&event, record.sequence);
+            }
+        }).await;
     });
     Ok(process)
 }
+
 async fn launch_with_sink(
     req: RunRequest,
     key: Option<String>,
     path: String,
     sink: EventSink,
 ) -> Result<Arc<Process>, String> {
-    launch_context(req, key, path, sink, None, false, None).await
+    launch_context(req, key, path, sink, false, None).await
 }
 pub(crate) async fn text_draft(
     request: RunRequest,
@@ -779,7 +841,7 @@ pub(crate) async fn text_draft_with_progress(
     let process = tokio::select! {
         biased;
         _ = &mut cancelled => return Err("已停止生成".into()),
-        process = timeout(deadline, launch_context(request, key, path, sink, None, reuse, None)) =>
+        process = timeout(deadline, launch_context(request, key, path, sink, reuse, None)) =>
             process.map_err(|_| "Agent 启动超时，请重试")??,
     };
     let outcome = timeout(deadline.saturating_sub(started.elapsed()), async {
@@ -819,11 +881,10 @@ async fn launch_context(
     key: Option<String>,
     path: String,
     sink: EventSink,
-    app: Option<AppHandle>,
     allow_pool: bool,
     native_context: Option<Arc<dyn context::NativeContext>>,
 ) -> Result<Arc<Process>, String> {
-    launch_context_mode(req, key, path, sink, app, allow_pool, native_context, LaunchMode::Turn { skydive_tools: false }).await
+    launch_context_mode(req, key, path, sink, LaunchServices::default(), allow_pool, native_context, LaunchMode::Turn { skydive_tools: false }).await
 }
 
 #[derive(Clone, Copy)]
@@ -839,7 +900,7 @@ async fn launch_context_mode(
     key: Option<String>,
     path: String,
     sink: EventSink,
-    app: Option<AppHandle>,
+    services: LaunchServices,
     allow_pool: bool,
     native_context: Option<Arc<dyn context::NativeContext>>,
     mode: LaunchMode,
@@ -953,6 +1014,9 @@ async fn launch_context_mode(
     // Claude stream-json retains one conversation per process.
     let can_pool = allow_pool && adapter.reusable()
         && (!fresh || matches!(req.agent.protocol.as_str(), "codex" | "acp"));
+    #[cfg(not(feature = "desktop"))]
+    let warming = false;
+    #[cfg(feature = "desktop")]
     let warming = req.agent.protocol == "codex" && req.action.is_none() && req.resume_id.is_none()
         && (prewarming || skydive_warm::pending(&req.session_id));
     let configuration = if warming || can_pool {
@@ -964,6 +1028,9 @@ async fn launch_context_mode(
     } else {
         None
     };
+    #[cfg(not(feature = "desktop"))]
+    let warm_identity = None;
+    #[cfg(feature = "desktop")]
     let warm_identity = if warming {
         Some(skydive_warm::identity(&req, &path, key.as_deref(), configuration.as_deref().unwrap_or_default()))
     } else {
@@ -1000,14 +1067,15 @@ async fn launch_context_mode(
     }
     // A retiring idle Codex still owns its thread writer until the OS reaps it.
     crate::provider_connections::wait_retired(req.resume_id.as_deref(), &req.session_id).await?;
-    let bridge = if let Some(app) = app.as_ref().filter(|_| !prewarming) {
-        Some(crate::browser_tools::attach(app.clone(), req.run_id.clone(), &mut req.mcp_servers).await?)
+    let bridge = if let Some(app) = services.app.as_ref().filter(|_| !prewarming) {
+        Some(crate::browser_tools::attach(app.clone(), req.run_id.clone(), &req.session_id, &mut req.mcp_servers)?)
     } else {
         None
     };
     if !matches!(req.action.as_deref(), Some("textDraft" | "accountQuota")) {
         crate::tool_catalog::inject(&mut req.mcp_servers, skydive_tools)?;
     }
+    #[cfg(feature = "desktop")]
     if !prewarming {
         if let Some(connection) = skydive_warm::take(&req.session_id, warm_identity.as_deref()).await {
             if let Some(bridge) = bridge {
@@ -1030,15 +1098,11 @@ async fn launch_context_mode(
     });
     let deepseek = req.profile.as_ref().is_some_and(crate::model_gateway::is_official_deepseek);
     let gateway = if let Some(profile) = &req.profile {
-        let diagnostics = app.as_ref().and_then(|app| {
-            app.try_state::<crate::diagnostics::Diagnostics>()
-                .map(|diagnostics| diagnostics.inner().clone())
-        });
         Some(
             crate::model_gateway::Gateway::start_for_effort(
                 profile,
                 key.as_deref().unwrap_or(""),
-                diagnostics,
+                services.diagnostics,
                 req.reasoning_effort.as_deref(),
             )
             .await?,
@@ -1060,7 +1124,7 @@ async fn launch_context_mode(
     adapter.configure_prefix(&mut cmd, &req)?;
     cmd.args(&req.agent.args)
         .current_dir(&req.cwd)
-        .env("PATH", path)
+        .env("PATH", &path)
         .envs(&req.agent.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1097,6 +1161,11 @@ async fn launch_context_mode(
         // continue to be attached to the actual thread through MCP.
         cmd.args(["-c", "web_search=\"disabled\""]);
     }
+    let mut native_secrets = crate::desktop_agents::configure(&mut cmd, &req.agent, req.native_model.as_deref())?;
+    let cline_mcp = crate::desktop_agents::cline_mcp::configure(&mut cmd, &req)?;
+    if let Some(settings) = &cline_mcp {
+        native_secrets.extend(settings.secrets.iter().cloned());
+    }
     if let Some(profile) = &req.profile {
         let secret = process_key.clone().unwrap_or_default();
         let excluded = req
@@ -1118,6 +1187,7 @@ async fn launch_context_mode(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
     let generation = crate::cli_install::generations::use_program(&req.agent.command)?;
+    let pi_mcp = crate::desktop_agents::pi_mcp::configure(&mut cmd, &req, &path)?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法启动 {}：{e}", req.agent.name))?;
@@ -1133,6 +1203,7 @@ async fn launch_context_mode(
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
+    secrets.extend(native_secrets);
     if let Some(token) = process_key {
         if !secrets.contains(&token) {
             secrets.push(token)
@@ -1208,10 +1279,7 @@ async fn launch_context_mode(
                 }
             }
             if let Some(p) = link.active() {
-                p.emit(
-                    "log",
-                    json!({"text":line.chars().take(4000).collect::<String>()}),
-                );
+                p.emit("log", json!({"text":line}));
             }
         }
     });
@@ -1250,7 +1318,9 @@ async fn launch_context_mode(
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
+        drop(cline_mcp);
         drop(scratch);
+        drop(pi_mcp);
         drop(generation);
         link.exited.send_replace(true);
         // The reader also closes the connection at EOF. Both select branches
@@ -1335,6 +1405,8 @@ fn make_process(
             }
         }
     }
+    let mut model_header_secrets = crate::types::model_header_secrets(req.profile.as_ref());
+    model_header_secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     let proc = Arc::new(Process {
         history_capture: Default::default(),
         adapter,
@@ -1353,6 +1425,7 @@ fn make_process(
         request: req,
         sink,
         secrets,
+        model_header_secrets,
         connection: connection.clone(),
         reused_thread,
         connection_reused: reused_connection,
@@ -1362,6 +1435,7 @@ fn make_process(
         finalizer: Mutex::new(None),
         driver_started: AtomicBool::new(false),
         acp_prompt_started: AtomicBool::new(false),
+        acp_output_received: AtomicBool::new(false),
         acp_cancel_sent: AtomicBool::new(false),
         acp_prompt_warning: Default::default(),
         driver_done: watch::channel(false).0,
@@ -1369,6 +1443,7 @@ fn make_process(
         previous: Mutex::new(Default::default()),
         event_ids: Mutex::new(Default::default()),
         codex_message_phases: Default::default(),
+        codex_file_previews: Default::default(),
         claude_streams: Mutex::new(HashMap::new()),
         approvals: Mutex::new(HashMap::new()),
         host_approvals: Mutex::new(HashMap::new()),
@@ -1555,7 +1630,7 @@ fn cli_test_report(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 #[path = "engine_context_tests.rs"]
 mod context_tests;
 #[cfg(test)]

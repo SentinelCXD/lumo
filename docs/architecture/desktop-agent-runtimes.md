@@ -1,12 +1,12 @@
 # 复用桌面 Agent 运行时
 
-各接入的使用说明见 [Agent 指南](../agents/README.md)。本文件覆盖分批接入的目标架构；具体客户端、版本与实测边界以各 Agent 的日期验收记录为准。
+各接入的使用说明见 [Agent 指南](../agents/README.md)。以下已实现路径按 2026-12-29 主分支 `2ff50d8e` 核对；未合入部分单独列为待交付约定。具体客户端、版本与实测边界以各 Agent 的日期验收记录为准。
 
-## 目标与验收条件
+## 已合入的运行时路径
 
-对 Pi (ACP)、oh-my-pi、Hermes Agent、Cline、Kimi 核实官方客户端分发和本机协议入口。在没有独立 CLI 时，复用已安装客户端中经过验证、可独立启动的 Agent；优先使用现有 ACP 接入。ZCode Protocol 只用于 ZCode，不作为通用桌面协议。
+Pi (ACP)、oh-my-pi、Hermes Agent、Cline 和 Kimi Code 使用各自的原生协议入口。在没有独立 CLI 时，Cline 与 Hermes 可复用兼容桌面包内能独立启动的 Agent。Pi Roam 使用专属本地服务桥接；Kimi 聊天接入仍待合入。ZCode Protocol 只用于 ZCode，不作为通用桌面协议。
 
-- 兼容的独立 CLI 优先，保留安装管理和自定义命令、参数、环境变量。默认 Kimi 聊天入口专用于聊天桌面包，同名 Code CLI 使用独立 Kimi Code 入口。
+- 兼容的独立 CLI 优先，保留安装管理和自定义命令、参数、环境变量。Kimi Code 使用官方 `kimi acp` 入口；Kimi 聊天桥接的独立入口仍待合入。
 - 只有默认内置 Agent 配置参与客户端自动探测；自定义路径或参数不被替换。
 - 探测和实际对话、模型发现、账号设置使用相同的运行时选择逻辑。
 - 对桌面运行时验证 ACP `initialize`，不在检测中创建会话或请求模型。检测成功不代表账号或模型已就绪。
@@ -17,11 +17,7 @@
 - Cline 的 MCP 使用原生配置入口：启动前将 Lumo 服务合并到独立的 `cline_mcp_settings.json`，通过 `CLINE_MCP_SETTINGS_PATH` 指向该文件，并设置 `CLINE_SESSION_BACKEND_MODE=local`。Cline 3.0.77 的 ACP 保存但不消费 `mcpServers`，已有 Hub 也不继承新子进程的环境；因此此路径的 ACP 会话参数不重复携带 MCP。stdio 使用会话工作目录，HTTP 映射为 `streamableHttp`，SSE 保持原样。桌面内置和独立 CLI 共用这条启动链路。
 - Cline 原生 MCP 配置只读合并，同名项以 Lumo 配置为准；临时目录与文件在 Unix 上分别使用 `0700`、`0600`，每个进程单独创建，随子进程退出清理，池化期间保持有效。原生 MCP 文件参与连接指纹，配置变化使空闲进程失效。认证头及敏感环境变量加入输出脱敏。原生配置无效时返回明确错误，不把 MCP 静默丢弃当作成功。
 - 缺少运行时、协议不兼容或客户端仅连接云端时，保留明确的独立 CLI 安装引导。
-- Kimi 聊天桌面版通过安装包内置 Node 和官方 `kimi-daimon` 启动器连接 `fd-rpc-only` 控制接口，再由 Lumo 的独立运行脚本适配为 ACP。仅验证完整的 Kimi 聊天安装包；不依赖哈希命名的私有 JS 模块。检测执行原生只读 RPC，不创建会话或请求模型。
-- Kimi 使用桌面配置中的模型和凭据；配置变化使空闲连接失效。凭据仅在桥接子进程内读取并参与所有 ACP 输出脱敏，临时副本和原生生成的模型配置在退出时清理。持久会话与桌面会话隔离，稳定路径保留原生历史，连接锁阻止同时接管同一会话。工具权限逐次通过 ACP 确认；仅声明已实现的文本与原生恢复能力。
-- Kimi 桥接进程退出时等待原生后台结束并清理临时配置；生产引擎和检测流程均为此保留有限的退出时间，超时继续使用进程终止兜底。
-- Kimi 聊天版与 Kimi Code 是两个独立 Agent。聊天版的 Daimon 桥接明确拒绝自定义 MCP，并返回建议使用 Kimi Code 的友好提示；Kimi Code 使用官方 `kimi acp`，优先复用用户设备上的 `~/.kimi-code/bin/kimi` 或 PATH 入口，缺少时由 CLI 安装目录提供官方安装脚本、npm 和 Homebrew 方案。Kimi Code ACP 声明 HTTP/SSE MCP 能力，Lumo 传入当前 MCP 与 Skill 资源，认证失败保留为明确的登录提示。
-- Kimi 在新建或恢复会话时，针对不支持的 MCP 返回携带 `data.mcpServer` 的结构化错误。现有 ACP 可选服务流程据此逐项跳过并提示，自动附带的 `lumo_tools` 不会阻断普通对话；返回此错误前不修改原生会话状态。
+- Kimi Code 使用官方 `kimi acp`，优先复用 `~/.kimi-code/bin/kimi` 或 PATH 入口；安装方式与 Node 依赖按当前安装目录定义选择。ACP 声明 HTTP/SSE MCP 能力，Lumo 传入当前 MCP 与 Skill 资源，认证失败保留为明确的登录提示。聊天版桥接的自定义 MCP 拒绝路径见下方待合入约定。
 - Pi Roam 是独立的 `pi-roam` 内置连接；保留旧 `pi` / `pi-acp` 配置，旧快照按现有目录补齐机制加入新入口。它固定使用官方桌面包或官方 CLI 的 Node 和 Chord 合约，不能将同名 `pi-roam` CLI 当成 `pi-acp` 程序。适配 1.10.x 和 1.12.x 默认本地实例；包内路径必须留在安装根目录内。
 - Pi Roam 通过仅本机用户可访问的 `server.sock` 查询状态并请求官方一次性 owner sign-in，使用原生签发的 bearer 连接 `/chord`。不读取或解密原生凭据。会话结束注销本次临时登录，不停止共享后台；探测与正常退出都给桥接进程有限的清理时间。
 - Pi (ACP) 的 `pi-acp` 可能只保存而不消费 ACP `mcpServers`。默认入口通过临时 Pi 扩展在 `session_start` 使用 `pi.registerMcpServer` 注册 Lumo MCP，在 `session_shutdown` 关闭；扩展和转接配置使用私有目录，Pi 的全局 `mcp.json`、认证和模型设置不被修改。
@@ -29,8 +25,23 @@
 - Pi Roam 检测和模型发现只读：使用 `SessionModels` 与原生模型选择器相同的只读目录描述符；默认模型来自 `SessionDefaultsKind`。ACP 会话先保留逻辑标识，首次 prompt 才通过 `Workspace.makeWorkspace` 创建私有会话，并通过 `AgentConversation` 发送、观察和原生 abort。Lumo 的本地标识映射保留工作目录和原生 workspace，用于跨进程续聊，拒绝路径穿越与工作目录改变。
 - Pi Roam 的取消完成需要原生 Stop 确认且运行状态变为空闲；会话目录更新不改变连接身份。
 - Pi Roam 仅转发当前 turn 的条目和流式增量，使用条目边界及稳定消息时间防止旧历史重放和部分输出重复。原生工具状态映射为 ACP 更新；Lumo 注入的 MCP 由临时本地转接注册到私有会话，支持 stdio、Streamable HTTP 和 SSE，工具调用逐次通过 ACP 权限确认，连接关闭时删除临时 MCP。桌面包和官方 CLI 共用此桥接器。
-- 已发现但缺少兼容入口的旧版 Kimi 或仅有 Kimi Code GUI 的安装单独显示产品名和连接限制，不将其标记为可执行 ACP 任务。
 - 使用实际发行包记录本机验证结果，区分版本检查、ACP 握手、真实模型对话和跨进程恢复。
+
+## 待合入的接入约定
+
+以下为独立功能分支的约定和验收记录，不代表当前主分支能力。发布指南前，应在对应实现合入后同步主分支，重查入口、模型、审批、取消与恢复路径。
+
+Kimi 聊天版随 [#108](https://github.com/bubugx/lumo/pull/108) 交付，分支边界如下：
+
+- Kimi 聊天桌面版通过安装包内置 Node 和官方 `kimi-daimon` 启动器连接 `fd-rpc-only` 控制接口，再由 Lumo 的独立运行脚本适配为 ACP。仅验证完整的 Kimi 聊天安装包；不依赖哈希命名的私有 JS 模块。检测执行原生只读 RPC，不创建会话或请求模型。
+- Kimi 使用桌面配置中的模型和凭据；配置变化使空闲连接失效。凭据仅在桥接子进程内读取并参与所有 ACP 输出脱敏，临时副本和原生生成的模型配置在退出时清理。持久会话与桌面会话隔离，稳定路径保留原生历史，连接锁阻止同时接管同一会话。工具权限逐次通过 ACP 确认；仅声明已实现的文本与原生恢复能力。
+- Kimi 桥接进程退出时等待原生后台结束并清理临时配置；生产引擎和检测流程均为此保留有限的退出时间，超时继续使用进程终止兜底。
+- Kimi 在新建或恢复会话时，针对不支持的 MCP 返回携带 `data.mcpServer` 的结构化错误。现有 ACP 可选服务流程据此逐项跳过并提示，自动附带的 `lumo_tools` 不会阻断普通对话；返回此错误前不修改原生会话状态。
+- 聊天版明确拒绝自定义 MCP，不能借用 Kimi Code 的三种 MCP 回执作为聊天版证据。原生账号与模型仍由 Kimi 聊天应用管理。
+
+连接状态与缺组件展示随 [#111](https://github.com/bubugx/lumo/pull/111) 交付：缺组件安装保留产品名和说明，成功的默认原生对话可提供历史验证证据；当前登录状态仍优先。主分支用户指南暂不描述这些尚未合入的界面行为。
+
+独立验收脚本随 [#112](https://github.com/bubugx/lumo/pull/112) 交付。本机模型夹具与真实账号必须分开记录，权限处理限于当前验收的已知临时资源；未合入前不得把脚本命令描述为主分支已有工具。
 
 ## 实现与验证顺序
 
@@ -40,7 +51,7 @@
 4. 覆盖路径优先级、自定义配置隔离、不完整安装、协议不兼容和子进程清理；运行桌面类型检查、相关测试与构建。
 5. 在 `docs/qa/` 记录实际测试版本、命令、结果和未能验证的项目。
 
-代码遵循现有 Rust 模块、`Agent` 配置和 `Detection` 返回格式，Kimi 原生控制接口由运行脚本桥接到现有 ACP 引擎，不添加项目依赖。原生测试放在对应模块中，脚本协议与生命周期测试沿用 Vitest。
+代码遵循现有 Rust 模块、`Agent` 配置和 `Detection` 返回格式；待合入的 Kimi 原生控制接口也通过运行脚本桥接到现有 ACP 引擎，不添加项目依赖。原生测试放在对应模块中，脚本协议与生命周期测试沿用 Vitest。
 
 ```sh
 cargo test --offline --manifest-path apps/desktop/src-tauri/Cargo.toml --lib desktop_agents

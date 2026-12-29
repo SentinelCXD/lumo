@@ -1,9 +1,9 @@
 //! Trusted single-turn preparation, shared by native UI and inbound control.
 //! Turn assembly is pure; native entry points first reconcile task locations.
 mod commands;
-mod resources;
+pub(crate) mod resources;
 mod skill_catalog;
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests;
 use crate::{
     host_store,
@@ -14,6 +14,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, path::Path};
+#[cfg(feature = "desktop")]
 use tauri::Manager;
 
 fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
@@ -210,6 +211,14 @@ pub(crate) fn execution_configuration(snapshot: &Value) -> Value {
     )
 }
 
+pub(crate) fn project_resource_roots(project: &Value) -> Vec<Value> {
+    let mut roots = crate::projects::roots(project);
+    if let Some(home) = project["homePath"].as_str() {
+        roots.push(json!({"path":home}));
+    }
+    roots
+}
+
 pub(crate) fn prepare_with_history(input: SingleTurnPreparation, root: Option<&Path>) -> Result<SingleTurnPlan, String> {
     let config = &input.configuration;
     let session = &input.session;
@@ -265,7 +274,7 @@ pub(crate) fn prepare_with_history(input: SingleTurnPreparation, root: Option<&P
             .and_then(|_|session["roleContext"]["fromMessage"].as_u64())
             .and_then(|from|usize::try_from(from).ok()).map(|from|from.min(user))
     } else {None};
-    let lumo = crate::task_inbox::concierge::is_lumo_turn(session);
+    let lumo = crate::concierge_prompt::is_lumo_turn(session);
     let plugin_wake = lumo && last["pluginPush"]["mode"] == "wake";
     let mut remote_mentions = mentions.iter().filter_map(|id| id.strip_prefix("a2a:"));
     let addressed_a2a = remote_mentions.next();
@@ -310,14 +319,15 @@ pub(crate) fn prepare_with_history(input: SingleTurnPreparation, root: Option<&P
     } else {
         selected_workspaces.iter().filter(|project| project["roots"].is_array()).flat_map(|project| crate::projects::roots(project)).collect()
     };
-    let mut resource_roots = if session["inboxId"].is_string() && session["projectResourceDirectories"].is_array() {
-        array(session, "projectResourceDirectories").to_vec()
+    let resource_roots = if session["inboxId"].is_string() && session["projectResourceDirectories"].is_array() {
+        let mut roots = array(session, "projectResourceDirectories").to_vec();
+        for project in &selected_workspaces {
+            if let Some(home) = project["homePath"].as_str() { roots.push(json!({"path":home})); }
+        }
+        roots
     } else {
-        selected_workspaces.iter().flat_map(|project| crate::projects::roots(project)).collect()
+        selected_workspaces.iter().flat_map(|project| project_resource_roots(project)).collect()
     };
-    for project in &selected_workspaces {
-        if let Some(home) = project["homePath"].as_str() { resource_roots.push(json!({"path":home})); }
-    }
     let workspaces: Vec<&Value> = resource_roots.iter().collect();
     let additional_directories: Vec<String> = directories.iter()
         .filter_map(|project| project["path"].as_str())
@@ -480,7 +490,7 @@ pub(crate) fn prepare_with_history(input: SingleTurnPreparation, root: Option<&P
         .collect::<Vec<_>>()
         .join("、");
     let mut instructions = vec![
-        if lumo { crate::task_inbox::concierge::INSTRUCTIONS.to_owned() } else { role.map(|role| format!("## 角色与职责\n你的身份：{}\n{}", string(role, "name"), string(role, "identity")))
+        if lumo { crate::concierge_prompt::INSTRUCTIONS.to_owned() } else { role.map(|role| format!("## 角色与职责\n你的身份：{}\n{}", string(role, "name"), string(role, "identity")))
             .unwrap_or_else(|| "## 角色与职责\n你是 Lumo 工作台的编程助手。按用户要求完成当前任务。有实际改动时说明改动和验证结果。".into())
         },
         crate::resource_policy::defaults().to_owned(),
@@ -508,7 +518,7 @@ pub(crate) fn prepare_with_history(input: SingleTurnPreparation, root: Option<&P
             json!(id),
         ));
     }
-    if let Some(guide) = crate::tool_catalog::lumo::reference_instructions(&mentions) {
+    if let Some(guide) = crate::lumo_guide::reference_instructions(&mentions) {
         instructions.push(guide);
     }
     if let Some(role) = role {
@@ -601,12 +611,12 @@ pub(crate) fn prepare_with_history(input: SingleTurnPreparation, root: Option<&P
         prompt = user_text.clone();
     }
     if lumo {
-        if let Some(hint) = crate::tool_catalog::lumo::routing_hint(if plugin_wake { "" } else { &user_text }) {
+        if let Some(hint) = crate::lumo_guide::routing_hint(if plugin_wake { "" } else { &user_text }) {
             prompt.push_str("\n\n");
             prompt.push_str(&hint);
         }
         prompt.push_str("\n\n");
-        prompt.push_str(crate::task_inbox::concierge::ROUTING_REMINDER);
+        prompt.push_str(crate::concierge_prompt::ROUTING_REMINDER);
     }
     let mut assistant = json!({
         "id": input.assistant_id,
@@ -741,6 +751,7 @@ pub(crate) fn preserve_relocated_context(
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 fn prepare_bound(
     app: &tauri::AppHandle,
     mut input: SingleTurnPreparation,
@@ -760,6 +771,7 @@ fn prepare_bound(
     prepare_with_history(input, hub.file.parent())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn host_prepare_single(
     app: tauri::AppHandle,
@@ -771,6 +783,7 @@ pub async fn host_prepare_single(
 }
 
 /// Large histories arrive as bytes serialized off the renderer's UI thread.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn host_prepare_single_fast(
     app: tauri::AppHandle,
