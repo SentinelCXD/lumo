@@ -7,13 +7,14 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createJiti } from "jiti";
 import { desktopApp, redactQa, vendorCommand } from "./lib/desktop-agent-qa.mjs";
+import { createResourcePermissionPolicy } from "./lib/desktop-agent-permissions.mjs";
 
 const allowed = ["hermes", "cline", "kimi", "pi-roam"];
 if (process.argv.includes("--help")) {
   console.log(
     "Usage: node scripts/verify-desktop-agent-resources.mjs [" +
       allowed.join("|") +
-      "]\nLive acceptance uses saved native accounts, read-only MCP probes and temporary Skill files. Kimi chat does not support injected MCP; that case deliberately reports failure. Overrides: LUMO_QA_<AGENT>_COMMAND, LUMO_QA_<AGENT>_APP, LUMO_AGENT_RESOURCES_OUTPUT.",
+      "]\nLive acceptance uses saved native accounts, read-only MCP probes and temporary Skill files. Only this run's named probe and exact Skill files may be approved once; all other permission requests are cancelled. Kimi chat does not support injected MCP; that case deliberately reports failure. Overrides: LUMO_QA_<AGENT>_COMMAND, LUMO_QA_<AGENT>_APP, LUMO_AGENT_RESOURCES_OUTPUT.",
   );
   process.exit(0);
 }
@@ -31,10 +32,12 @@ const { resourceContext } = await jiti.import("../apps/desktop/src/lib/resource-
 const mcpFile = resolve("scripts/fixtures/resource-probe-mcp.mjs");
 
 class Acp {
-  constructor(command, args, env, cwd) {
+  constructor(command, args, env, cwd, permissionPolicy) {
     this.next = 0;
     this.pending = new Map();
     this.events = [];
+    this.permissionPolicy = permissionPolicy;
+    this.permissions = [];
     this.child = spawn(command, args, {
       cwd,
       env,
@@ -61,26 +64,7 @@ class Acp {
       }
       if (packet.method) {
         this.events.push(packet);
-        if (packet.id !== undefined) {
-          const input = JSON.stringify(packet.params?.toolCall || {});
-          const readOnly =
-            /read_nonce|read.file|readfile|read_file|ReadFile|read_text|读取|查看|\bcat\b|\bsed\b/i.test(
-              input,
-            );
-          const option = packet.params?.options?.find((item) => item.kind === "allow_once");
-          this.send({
-            id: packet.id,
-            result:
-              packet.method === "session/request_permission"
-                ? {
-                    outcome:
-                      readOnly && option
-                        ? { outcome: "selected", optionId: option.optionId }
-                        : { outcome: "cancelled" },
-                  }
-                : {},
-          });
-        }
+        if (packet.id !== undefined) void this.answerRequest(packet).catch(() => {});
       } else if (this.pending.has(packet.id)) {
         const pending = this.pending.get(packet.id);
         this.pending.delete(packet.id);
@@ -89,6 +73,20 @@ class Acp {
         else pending.resolve(packet.result);
       }
     });
+  }
+  async answerRequest(packet) {
+    if (packet.method !== "session/request_permission") {
+      this.send({ id: packet.id, error: { code: -32601, message: "Unsupported client method" } });
+      return;
+    }
+    const scope = this.permissionScope;
+    let outcome = await this.permissionPolicy(packet.params, scope).catch(() => ({
+      outcome: "cancelled",
+    }));
+    // A file check can outlive the prompt that authorized it.
+    if (scope !== this.permissionScope) outcome = { outcome: "cancelled" };
+    this.permissions.push({ phase: scope?.phase || "inactive", outcome: outcome.outcome });
+    this.send({ id: packet.id, result: { outcome } });
   }
   send(packet) {
     this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n");
@@ -114,13 +112,20 @@ class Acp {
       this.send({ id, method, params });
     });
   }
-  async prompt(sessionId, text) {
+  async prompt(sessionId, text, phase) {
     this.events = [];
-    const result = await this.rpc(
-      "session/prompt",
-      { sessionId, prompt: [{ type: "text", text }] },
-      120_000,
-    );
+    const scope = { sessionId, phase };
+    this.permissionScope = scope;
+    let result;
+    try {
+      result = await this.rpc(
+        "session/prompt",
+        { sessionId, prompt: [{ type: "text", text }] },
+        120_000,
+      );
+    } finally {
+      if (this.permissionScope === scope) this.permissionScope = undefined;
+    }
     const updates = this.events.map((event) => event.params?.update).filter(Boolean);
     return {
       result,
@@ -157,6 +162,7 @@ for (const id of selected) {
   await mkdir(skillFolder, { recursive: true });
   const nonce = "MCP_" + randomUUID();
   const skillNonce = "SKILL_" + randomUUID();
+  const mcpServer = "lumo_resource_probe_" + randomUUID().replaceAll("-", "").slice(0, 16);
   const nonceFile = join(folder, "mcp-nonce.txt");
   const receipt = join(folder, "mcp-receipt.jsonl");
   await writeFile(nonceFile, nonce);
@@ -207,7 +213,7 @@ for (const id of selected) {
         env.CLINE_MCP_SETTINGS_PATH,
         JSON.stringify({
           mcpServers: {
-            lumo_resource_probe: {
+            [mcpServer]: {
               type: "stdio",
               command: process.execPath,
               args: [mcpFile, nonceFile, receipt],
@@ -266,7 +272,12 @@ for (const id of selected) {
         roamMcp,
       ];
     }
-    acp = new Acp(command, args, env, folder);
+    const permissionPolicy = await createResourcePermissionPolicy({
+      cwd: folder,
+      skillFiles: [skill.path, join(skillFolder, "evidence.txt")],
+      mcpServer,
+    });
+    acp = new Acp(command, args, env, folder, permissionPolicy);
     const init = await acp.rpc("initialize", {
       protocolVersion: 1,
       clientInfo: { name: "lumo-resource-acceptance", version: "1" },
@@ -279,7 +290,7 @@ for (const id of selected) {
         cwd: folder,
         mcpServers: [
           {
-            name: "lumo_resource_probe",
+            name: mcpServer,
             command: process.execPath,
             args: [mcpFile, nonceFile, receipt],
             env: [],
@@ -323,7 +334,8 @@ for (const id of selected) {
       try {
         const result = await acp.prompt(
           session.sessionId,
-          "Call read_nonce from the lumo_resource_probe MCP server. It is a read-only acceptance probe. Reply only with the returned nonce. Do not read local files or use other tools.",
+          `Call read_nonce from the ${mcpServer} MCP server. It is a read-only acceptance probe. Reply only with the returned nonce. Do not read local files or use other tools.`,
+          "mcp",
         );
         const invoked = (await readFile(receipt, "utf8").catch(() => "")).includes(
           '"tool":"read_nonce"',
@@ -354,7 +366,7 @@ for (const id of selected) {
         ]
           .filter(Boolean)
           .join("\n\n");
-        const result = await acp.prompt(session.sessionId, prompt);
+        const result = await acp.prompt(session.sessionId, prompt, "skill");
         report(
           selected ? "selected-skill" : "catalog-skill",
           result.text.includes(skillNonce) && result.tools.length > 0,
@@ -372,6 +384,7 @@ for (const id of selected) {
     record.error = error.message;
     console.log(JSON.stringify(redactQa({ agent: id, error: record.error }, env)));
   } finally {
+    record.permissions = acp?.permissions || [];
     await acp?.close();
   }
   records.push(redactQa(record, env));
