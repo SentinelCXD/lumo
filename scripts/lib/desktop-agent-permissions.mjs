@@ -77,7 +77,13 @@ export async function createResourcePermissionPolicy({ cwd, skillFiles, mcpServe
       try {
         permitted = paths.length > 0;
         for (const file of paths) {
-          if (typeof file !== "string" || !file || /[\0\r\n]/.test(file)) {
+          // resolve() erases parent segments, but a tool may follow symlinks first.
+          if (
+            typeof file !== "string" ||
+            !file ||
+            /[\0\r\n]/.test(file) ||
+            file.split(/[\\/]/).includes("..")
+          ) {
             permitted = false;
             break;
           }

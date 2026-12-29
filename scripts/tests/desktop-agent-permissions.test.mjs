@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { createResourcePermissionPolicy } from "../lib/desktop-agent-permissions.mjs";
 
@@ -140,6 +140,58 @@ test("cancels a temporary file replaced with a symlink or removed", async (t) =>
   await rm(skillFiles[1]);
   assert.deepEqual(await policy(request({ path: skillFiles[1] }), scope), denied);
 });
+
+for (const batch of [false, true]) {
+  test(`cancels ${batch ? "batch" : "single-file"} reads with ambiguous parent segments`, async (t) => {
+    const { cwd, skillFiles, outside, policy } = await fixture(t);
+    const otherRun = dirname(outside);
+    const target = join(otherRun, "nested");
+    await mkdir(target);
+    await symlink(target, join(cwd, "linked"), process.platform === "win32" ? "junction" : "dir");
+
+    for (const [index, file] of skillFiles.entries()) {
+      const suffix = relative(cwd, file);
+      const shadow = join(otherRun, suffix);
+      await mkdir(dirname(shadow), { recursive: true });
+      await writeFile(shadow, "outside fixture");
+      // Keep the raw parent segment: join() would hide the resolution mismatch.
+      const redirected = `linked${sep}..${sep}${suffix}`;
+      assert.equal(resolve(cwd, redirected), file);
+      assert.equal(await readFile(`${cwd}${sep}${redirected}`, "utf8"), "outside fixture");
+      assert.equal(await readFile(file, "utf8"), "owned probe fixture");
+
+      const missing = `missing${sep}..${sep}${suffix}`;
+      assert.equal(resolve(cwd, missing), file);
+      await assert.rejects(readFile(`${cwd}${sep}${missing}`), { code: "ENOENT" });
+      for (const path of [
+        redirected,
+        missing,
+        `${cwd}${sep}${redirected}`,
+        `${cwd}${sep}${missing}`,
+      ]) {
+        const toolCalls = batch
+          ? [
+              {
+                title: "read_files",
+                kind: "read",
+                rawInput: { files: skillFiles.map((path) => ({ path })) },
+              },
+            ]
+          : [
+              ...["read_file", "read_text_file", "ReadFile"].map((title) => ({
+                title,
+                kind: "read",
+                rawInput: { path },
+              })),
+              { title: "Read", kind: "read", rawInput: { file_path: path } },
+            ];
+        if (batch) toolCalls[0].rawInput.files[index].path = path;
+        for (const toolCall of toolCalls)
+          assert.deepEqual(await policy(request({}, { toolCall }), scope), denied);
+      }
+    }
+  });
+}
 
 test("approves only this run's exact no-argument MCP probe during its own step", async (t) => {
   const { policy, mcpServer, skillFiles } = await fixture(t);
