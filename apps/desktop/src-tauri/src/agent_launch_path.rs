@@ -152,6 +152,12 @@ pub(crate) async fn prepare_agent_launch(agent: &mut Agent, base: &str) -> Resul
         return Ok(search);
     }
     if crate::desktop_agents::default_agent(agent) {
+        // The standalone `kimi` command belongs to Kimi Code, even when
+        // the chat desktop runtime is missing.
+        if agent.id == "kimi" {
+            crate::desktop_agents::prepare(agent)?;
+            return Ok(refreshed_agent_path(base).await);
+        }
         let local = std::env::join_paths(local_agent_path(base))
             .unwrap_or_default()
             .to_string_lossy()
