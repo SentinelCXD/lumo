@@ -78,26 +78,47 @@ it("shows an installed Kimi desktop alongside runnable CLIs and preserves the mi
   }
 });
 
-it.each(["zh-CN", "en"] as const)(
-  "keeps an incomplete desktop selectable without discovering models in the %s setup flow",
-  async (locale) => {
+it.each(
+  (["zh-CN", "en"] as const).flatMap((locale) =>
+    [
+      { id: "kimi", name: "Kimi", detail: undefined, english: "compatible connection component" },
+      {
+        id: "qwen",
+        name: "Qwen Code",
+        detail:
+          "Qwen Code 桌面版的内置 CLI 不可用。请更新桌面版后重新检测，或安装独立 Qwen Code CLI。",
+        english:
+          "Qwen Code Desktop’s bundled CLI is unavailable. Update the app and scan again, or install the standalone Qwen Code CLI.",
+      },
+      {
+        id: "qwen",
+        name: "Qwen Code",
+        detail: "Qwen Code 桌面版检测超时。首次启动可能较慢，请稍后重新检测。",
+        english:
+          "Qwen Code Desktop took too long to respond. The first launch can be slow. Please scan again shortly.",
+      },
+    ].map((fixture) => ({ locale, ...fixture })),
+  ),
+)(
+  "keeps an incomplete $name desktop selectable with localized details in $locale: $detail",
+  async ({ locale, id, name, detail, english: translated }) => {
     await setLanguagePreference(locale);
     const agent = {
-      id: "kimi",
-      name: "Kimi",
+      id,
+      name,
       protocol: "acp",
-      command: "kimi",
-      args: ["acp"],
+      command: id,
+      args: id === "qwen" ? ["--acp"] : ["acp"],
     } as Agent;
     const state = {
       agents: [agent],
       detections: [
-        { id: "kimi", installed: false, desktopBundle: true, readiness: "unavailable" },
+        { id, installed: false, desktopBundle: true, readiness: "unavailable", detail },
       ] as Detection[],
       profiles: [],
       providerInstances: [],
     };
-    const choice = { agentId: "kimi", profileId: "" };
+    const choice = { agentId: id, profileId: "" };
     const status = inspectLaunchSelection(state, choice);
     const element = document.createElement("div");
     const root = createRoot(element);
@@ -129,13 +150,21 @@ it.each(["zh-CN", "en"] as const)(
         english ? "Connection component required" : "需要连接组件",
       );
       expect(element.querySelector("[role=combobox]")?.textContent).toContain(
-        english ? "Kimi · Desktop app found" : "Kimi · 已找到桌面版",
+        english ? `${name} · Desktop app found` : `${name} · 已找到桌面版`,
       );
       expect(element.querySelectorAll("[role=tab]")).toHaveLength(3);
       expect(status.state).toBe("install");
-      expect(status.reason).toContain(
-        english ? "compatible connection component" : "兼容的连接组件",
-      );
+      expect(status.reason).toContain(english ? translated : detail || "兼容的连接组件");
+      expect(element.querySelector(".setup-hint")?.textContent).toBe(status.reason);
+      if (detail) {
+        expect(element.querySelector(".setup-detected-agent")?.getAttribute("title")).toBe(
+          english ? translated : detail,
+        );
+        expect(state.detections[0].detail).toBe(detail);
+      }
+      if (english) {
+        expect(element.querySelector(".setup-hint")?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+      }
       expect(canStartLaunch(status)).toBe(false);
       expect(mocks.modelPicker).not.toHaveBeenCalled();
     } finally {

@@ -2,6 +2,7 @@ import { t as translate } from "../lib/i18n";
 import { Button } from "@lumo/ui";
 import { Check } from "lucide-react";
 import type { Agent, Detection } from "../lib/types";
+import { agentStatusText } from "../lib/agent-status-text";
 import { AgentMark } from "./AgentMark";
 
 export function DetectedAgents({
@@ -36,7 +37,7 @@ export function DetectedAgents({
             className="secondary setup-detected-agent"
             disabled={busy}
             aria-pressed={selected}
-            title={detection.detail}
+            title={agentStatusText(detection.detail)}
             onClick={() => {
               if (!selected) onSelect(agent.id);
             }}

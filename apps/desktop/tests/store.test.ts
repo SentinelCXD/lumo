@@ -51,24 +51,49 @@ import { permissionPreference } from "../src/lib/permission-preferences";
 import { agentConnectionStatus } from "../src/lib/agent-detection";
 import { emit, listen } from "@tauri-apps/api/event";
 const seed = useHub.getState();
-it("refreshes native provider model catalogs after re-detecting external Agent configuration", async () => {
+it("clears memory and stored model catalogs only after a successful Agent recheck", async () => {
+  const storage = new Map<string, string>();
+  const storageKey = "lumo.agent-model-catalogs.v1";
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  });
   invalidateModelCatalogs();
   const agent = seed.agents.find((agent) => agent.id === "cline")!;
   expect(agent).toBeDefined();
   useHub.setState({ agents: [agent] });
   let changed = false;
+  let failed = true;
   mock.call.mockImplementation(async (command) => {
-    if (command === "detect_agents") return [{ id: "cline", installed: true }];
+    if (command === "detect_agents") {
+      if (failed) throw Error("IPC unavailable");
+      return [{ id: "cline", installed: true }];
+    }
     if (command === "discover_agent_models")
       return [{ id: changed ? "cline/deepseek/model" : "gemini-model", name: "fixture" }];
     return null;
   });
-  await discoverModels(agent);
-  expect(cachedModels(modelCacheKey(agent))?.[0].id).toBe("gemini-model");
-  changed = true;
-  await refreshAgentDetections();
-  expect(cachedModels(modelCacheKey(agent))).toBeUndefined();
-  expect((await discoverModels(agent))[0].id).toBe("cline/deepseek/model");
+  try {
+    await discoverModels(agent);
+    expect(cachedModels(modelCacheKey(agent))?.[0].id).toBe("gemini-model");
+    await vi.waitFor(() => expect(storage.get(storageKey)).toContain("gemini-model"));
+    const saved = storage.get(storageKey);
+    changed = true;
+    await expect(refreshAgentDetections()).rejects.toThrow("IPC unavailable");
+    expect(cachedModels(modelCacheKey(agent))?.[0].id).toBe("gemini-model");
+    expect(storage.get(storageKey)).toBe(saved);
+    failed = false;
+    await refreshAgentDetections();
+    expect(cachedModels(modelCacheKey(agent))).toBeUndefined();
+    expect(storage.has(storageKey)).toBe(false);
+    expect((await discoverModels(agent))[0].id).toBe("cline/deepseek/model");
+    await vi.waitFor(() => expect(storage.get(storageKey)).toContain("cline/deepseek/model"));
+    expect(storage.get(storageKey)).not.toContain("gemini-model");
+  } finally {
+    invalidateModelCatalogs();
+    vi.unstubAllGlobals();
+  }
 });
 function emptyReplay(cursor: unknown) {
   return { events: [], nextCursor: cursor, snapshotRequired: false, hasMore: false };

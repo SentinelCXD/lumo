@@ -62,7 +62,7 @@ export function inspectLaunchSelection(
     return {
       state: "install",
       reason: detection?.desktopBundle
-        ? detection.detail ||
+        ? agentStatusText(detection.detail) ||
           t(
             "已找到 {0} 桌面版，请安装兼容的连接组件。",
             "Found the {0} desktop app. Install a compatible connection component.",
