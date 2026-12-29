@@ -14,6 +14,8 @@ pub(crate) use cline::settings_path as cline_settings_path;
 
 pub(crate) fn default_agent(agent: &Agent) -> bool {
     let (command, args): (&str, &[&str]) = match agent.id.as_str() {
+        #[cfg(target_os = "macos")]
+        "opencode" if agent.env.is_empty() && agent.a2a.is_none() => ("opencode", &["acp"]),
         "pi-roam" => ("pi-roam", &[]),
         "pi" => ("pi-acp", &[]),
         "omp" => ("omp", &["acp"]),
@@ -47,6 +49,15 @@ struct Candidate {
 }
 
 #[cfg(target_os = "macos")]
+fn opencode_candidate(root: PathBuf) -> Candidate {
+    Candidate {
+        root,
+        entry: "Contents/Resources/opencode-cli",
+        marker: "Contents/MacOS/OpenCode",
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn applications() -> impl Iterator<Item = PathBuf> {
     crate::user_home::directory()
         .ok()
@@ -56,6 +67,12 @@ fn applications() -> impl Iterator<Item = PathBuf> {
 }
 
 fn candidates(agent: &Agent) -> Vec<Candidate> {
+    #[cfg(target_os = "macos")]
+    if agent.id == "opencode" {
+        return applications()
+            .map(|root| opencode_candidate(root.join("OpenCode.app")))
+            .collect();
+    }
     #[cfg(target_os = "macos")]
     if agent.id == "pi-roam" { return applications().map(|root| pi_roam::candidate(root.join("Pi Roam.app"))).collect(); }
     let mut candidates = Vec::new();
@@ -190,8 +207,12 @@ pub(crate) fn prepare(agent: &mut Agent) -> Result<(), String> {
 }
 
 pub(crate) async fn detect(agent: &Agent, path: &str) -> Value {
+    detect_in(agent, path, &candidates(agent)).await
+}
+
+async fn detect_in(agent: &Agent, path: &str, candidates: &[Candidate]) -> Value {
     let failed = |detail: String| json!({"id":agent.id,"installed":false,"desktopBundle":true,"readiness":"unavailable","detail":detail});
-    let command = match locate(agent) {
+    let command = match locate_in(agent, candidates) {
         Ok(Some(command)) => command,
         Ok(None) => {
             #[cfg(target_os = "macos")]
@@ -209,6 +230,11 @@ pub(crate) async fn detect(agent: &Agent, path: &str) -> Value {
         return failed(error);
     }
     match crate::cli_install::probe::verify_acp(&launch, path).await {
+        // The OpenCode settings row supplies its own bundled-ACP label and guidance.
+        Ok(version) if agent.id == "opencode" => json!({
+            "id":agent.id,"installed":true,"desktopBundle":true,"path":command,
+            "version":version,"readiness":"unknown"
+        }),
         Ok(version) => json!({
             "id":agent.id,"installed":true,"desktopBundle":true,"path":command,
             "version":format!("{} 桌面版 · 内置 Agent {version}",agent.name),

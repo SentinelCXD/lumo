@@ -1,5 +1,31 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[path = "opencode_tests.rs"]
+mod opencode;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires an installed OpenCode desktop app; ACP initialize only, no model request"]
+async fn installed_opencode_desktop_detects_and_prepares_the_same_acp_entry() {
+    let original: Agent = serde_json::from_value(json!({
+        "id":"opencode","name":"OpenCode","command":"opencode","args":["acp"],"protocol":"acp"
+    }))
+    .unwrap();
+    let detection = detect(&original, "/usr/bin:/bin:/usr/sbin:/sbin").await;
+    assert_eq!(detection["installed"], true, "{detection}");
+    assert_eq!(detection["desktopBundle"], true, "{detection}");
+    let mut launch = original;
+    crate::prepare_agent_launch(&mut launch, "/usr/bin:/bin:/usr/sbin:/sbin")
+        .await
+        .unwrap();
+    assert_eq!(
+        dunce::canonicalize(launch.command).unwrap(),
+        dunce::canonicalize(detection["path"].as_str().unwrap()).unwrap()
+    );
+    assert_eq!(launch.args, ["acp"]);
+}
+
 fn agent(id: &str) -> Agent {
     let (command, args) = match id {
         "pi-roam" => ("pi-roam", vec![]),
