@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub(crate) mod pi_mcp;
+pub(crate) mod cline;
+pub(crate) mod cline_mcp;
+pub(crate) use cline::configure;
+pub(crate) use cline::settings_path as cline_settings_path;
 
 pub(crate) fn default_agent(agent: &Agent) -> bool {
     let (command, args): (&str, &[&str]) = match agent.id.as_str() {
@@ -13,6 +17,7 @@ pub(crate) fn default_agent(agent: &Agent) -> bool {
         "hermes" => ("hermes", &["acp"]),
         "cline" => ("cline", &["--acp"]),
         "kimi" => ("kimi", &["acp"]),
+        "kimi-code" => ("kimi", &["acp"]),
         _ => return false,
     };
     agent.protocol == "acp"
@@ -37,8 +42,63 @@ struct Candidate {
     marker: &'static str,
 }
 
-fn candidates(_agent: &Agent) -> Vec<Candidate> {
-    Vec::new()
+#[cfg(target_os = "macos")]
+fn applications() -> impl Iterator<Item = PathBuf> {
+    crate::user_home::directory()
+        .ok()
+        .map(|home| home.join("Applications"))
+        .into_iter()
+        .chain([PathBuf::from("/Applications")])
+}
+
+fn candidates(agent: &Agent) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    if agent.id == "hermes" {
+        return applications().map(|applications| Candidate {
+            root: applications.join("Hermes Agent.app"),
+            entry: "Contents/Resources/agent-payload/bin/hermes",
+            marker: "Contents/Resources/app.asar",
+        }).collect();
+    }
+    #[cfg(target_os = "macos")]
+    if agent.id == "cline" {
+        for applications in applications() {
+            candidates.push(Candidate {
+                root: applications.join("Cline.app"),
+                entry: "Contents/MacOS/cline-cli",
+                marker: "Contents/MacOS/cline-app",
+            });
+        }
+    }
+    #[cfg(windows)]
+    if agent.id == "cline" {
+        for (key, suffix) in [
+            ("LOCALAPPDATA", "Cline"),
+            ("LOCALAPPDATA", "Programs/Cline"),
+            ("ProgramFiles", "Cline"),
+        ] {
+            if let Some(root) = std::env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|root| root.is_absolute())
+            {
+                candidates.push(Candidate {
+                    root: root.join(suffix),
+                    entry: "cline-cli.exe",
+                    marker: "cline-app.exe",
+                });
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if agent.id == "cline" {
+        candidates.push(Candidate {
+            root: PathBuf::from("/usr/bin"),
+            entry: "cline-cli",
+            marker: "cline-app",
+        });
+    }
+    candidates
 }
 
 fn entry(candidate: &Candidate) -> Option<PathBuf> {
@@ -85,6 +145,17 @@ pub(crate) fn locate(agent: &Agent) -> Result<Option<String>, String> {
 }
 
 fn apply(agent: &mut Agent, command: String) -> Result<(), String> {
+    if agent.id == "hermes" {
+        // Match the desktop's backend environment so bundled Node and other
+        // tools remain available, without overriding an explicit tools root.
+        let entry = PathBuf::from(&command);
+        if let Some(payload) = entry.parent().and_then(|bin| bin.parent()) {
+            agent
+                .env
+                .entry("HERMES_RUNTIME_DIR".into())
+                .or_insert_with(|| payload.join("tools").to_string_lossy().into_owned());
+        }
+    }
     agent.command = command;
     Ok(())
 }
@@ -114,7 +185,15 @@ pub(crate) async fn detect(agent: &Agent, path: &str) -> Value {
     let failed = |detail: String| json!({"id":agent.id,"installed":false,"desktopBundle":true,"readiness":"unavailable","detail":detail});
     let command = match locate(agent) {
         Ok(Some(command)) => command,
-        Ok(None) => return json!({"id":agent.id,"installed":false,"detail":guide(agent)}),
+        Ok(None) => {
+            #[cfg(target_os = "macos")]
+            if agent.id == "kimi-code" && applications().any(|root| root.join("Kimi Code.app/Contents/MacOS/Kimi Code").is_file()) {
+                let mut result = failed(format!("已找到 Kimi Code 桌面版，此安装包没有可独立启动的 ACP 入口。{}", guide(agent)));
+                result["version"] = json!("Kimi Code 桌面版");
+                return result;
+            }
+            return json!({"id":agent.id,"installed":false,"detail":guide(agent)});
+        }
         Err(detail) => return failed(detail),
     };
     let mut launch = agent.clone();

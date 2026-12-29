@@ -1,4 +1,6 @@
+import { versionTag } from "./release-version.mjs";
 import { releaseBase } from "./release-location.mjs";
+import { platforms } from "./release-platforms.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 export class GitHubApiError extends Error {
@@ -139,7 +141,7 @@ export async function tagCommit(api, tag) {
   throw Error("Release tag does not resolve to a commit");
 }
 
-export const versionTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+export { versionTag };
 
 function verifiedRun(run, repository, sha, branch) {
   return (
@@ -217,7 +219,7 @@ export async function requireReusableBuild(api, repository, runId) {
     jobs.push(...batch.jobs);
     if (batch.jobs.length < 100) break;
   }
-  for (const platform of ["mac-arm64", "mac-x64", "windows-x64", "android"]) {
+  for (const platform of Object.keys(platforms)) {
     if (
       !jobs.some(
         (job) =>
@@ -234,7 +236,7 @@ export async function requireReusableBuild(api, repository, runId) {
     artifacts.push(...batch.artifacts);
     if (batch.artifacts.length < 100) break;
   }
-  for (const platform of ["mac-arm64", "mac-x64", "windows-x64", "android"]) {
+  for (const platform of Object.keys(platforms)) {
     if (!artifacts.some((artifact) => artifact.name === `client-${platform}` && !artifact.expired))
       throw Error(`Artifact reuse requires an unexpired client-${platform} archive`);
   }

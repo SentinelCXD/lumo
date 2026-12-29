@@ -39,10 +39,36 @@ import {
   setSessionMode,
   setSessionPermission,
   restoreHostSnapshot,
+  refreshAgentDetections,
 } from "../src/lib/store";
+import {
+  cachedModels,
+  discoverModels,
+  invalidateModelCatalogs,
+  modelCacheKey,
+} from "../src/lib/agent-models";
 import { permissionPreference } from "../src/lib/permission-preferences";
 import { emit, listen } from "@tauri-apps/api/event";
 const seed = useHub.getState();
+it("refreshes native provider model catalogs after re-detecting external Agent configuration", async () => {
+  invalidateModelCatalogs();
+  const agent = seed.agents.find((agent) => agent.id === "cline")!;
+  expect(agent).toBeDefined();
+  useHub.setState({ agents: [agent] });
+  let changed = false;
+  mock.call.mockImplementation(async (command) => {
+    if (command === "detect_agents") return [{ id: "cline", installed: true }];
+    if (command === "discover_agent_models")
+      return [{ id: changed ? "cline/deepseek/model" : "gemini-model", name: "fixture" }];
+    return null;
+  });
+  await discoverModels(agent);
+  expect(cachedModels(modelCacheKey(agent))?.[0].id).toBe("gemini-model");
+  changed = true;
+  await refreshAgentDetections();
+  expect(cachedModels(modelCacheKey(agent))).toBeUndefined();
+  expect((await discoverModels(agent))[0].id).toBe("cline/deepseek/model");
+});
 function emptyReplay(cursor: unknown) {
   return { events: [], nextCursor: cursor, snapshotRequired: false, hasMore: false };
 }
@@ -282,14 +308,14 @@ describe("Agent execution lifecycle", () => {
       "snapshot unavailable",
     );
   });
-  it("keeps an A2A mention on the user turn while launching the local Lumo executor", async () => {
+  it("keeps the full A2A mention on the user turn while launching the local Lumo executor", async () => {
     useHub.setState({
       sessions: [{ ...session(), kind: "lumo" }],
       agents: [
         ...seed.agents,
         {
           id: "merlin-a2a",
-          name: "Merlin",
+          name: "Merlin 排查助手",
           protocol: "a2a",
           command: "",
           args: [],
@@ -306,12 +332,20 @@ describe("Agent execution lifecycle", () => {
       ],
     });
 
-    await useHub.getState().send("@Merlin 检查状态", [], { mentionIds: ["a2a:merlin-a2a"] });
+    await useHub
+      .getState()
+      .send('[@ id="a2a:merlin-a2a" label="Merlin 排查助手" escaped="true"]分析一下', [], {
+        mentionIds: ["a2a:merlin-a2a"],
+      });
 
     const runs = mock.call.mock.calls.filter(([command]) => command === "run_agent");
     expect(runs).toHaveLength(1);
     expect(runs[0][1].request.agent.id).toBe("codex");
-    expect(useHub.getState().sessions[0].messages[0].mentionIds).toEqual(["a2a:merlin-a2a"]);
+    expect(useHub.getState().sessions[0].messages[0]).toMatchObject({
+      mentionIds: ["a2a:merlin-a2a"],
+      mentionNames: ["Merlin 排查助手"],
+      blocks: [{ text: "@Merlin 排查助手分析一下" }],
+    });
   });
   it.each([{ detections: [] }, { detections: [{ id: "codex", installed: false }] }])(
     "lets the native launcher resolve a configured CLI when detection is empty or stale ($detections)",

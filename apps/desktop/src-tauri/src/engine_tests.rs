@@ -3,6 +3,14 @@ use crate::model_selection::codex_default_model;
 use tokio::sync::mpsc;
 #[path = "engine_tests/pi_mcp.rs"]
 mod pi_mcp;
+#[path = "engine_tests/cline_mcp.rs"]
+mod cline_mcp;
+#[path = "engine_tests/desktop_agents.rs"]
+mod desktop_agents;
+#[path = "engine_tests/hermes.rs"]
+mod hermes;
+#[path = "engine_tests/kimi_code.rs"]
+mod kimi_code;
 #[path = "engine_tests/a2a_stream.rs"]
 mod a2a_stream;
 #[path = "engine_tests/acp_history.rs"]
@@ -13,7 +21,7 @@ mod mcp_approval;
 mod dispatch;
 #[path = "engine_tests/draft_pool.rs"]
 mod draft_pool;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "desktop", any(target_os = "macos", target_os = "linux")))]
 #[path = "engine_tests/native_context.rs"]
 mod native_context;
 fn pool_test_lock() -> &'static Mutex<()> {
@@ -244,7 +252,7 @@ async fn persistent_cli_leases_reuse_only_completed_matching_turns_and_keep_run_
                 Arc::new(move |e| {
                     let _ = tx.send(e);
                 }),
-                None,
+
                 true,
                 None,
             )
@@ -373,7 +381,7 @@ async fn idle_cli_pool_bounds_accounts_capacity_and_login_invalidation() {
             Arc::new(move |e| {
                 let _ = tx.send(e);
             }),
-            None,
+
             true,
             None,
         )
@@ -469,6 +477,7 @@ async fn idle_cli_pool_bounds_accounts_capacity_and_login_invalidation() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(feature = "desktop")]
 #[tokio::test]
 #[ignore = "Requires LUMO_REAL_CODEX and LUMO_REAL_CLAUDE; local model endpoint, no subscription usage"]
 async fn real_clis_reuse_connections_and_report_cold_warm_timings() {
@@ -590,7 +599,7 @@ async fn real_clis_reuse_connections_and_report_cold_warm_timings() {
                 Arc::new(move |event| {
                     let _ = tx.send(event);
                 }),
-                None,
+
                 true,
                 fence,
             )
@@ -1050,6 +1059,7 @@ async fn live_deepseek_agent_tool_cycle() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(feature = "desktop")]
 #[tokio::test]
 #[ignore = "Requires LUMO_REAL_CODEX, LUMO_NATIVE_CODEX_HOME and LUMO_KNOWLEDGE_BINARY"]
 async fn real_codex_retrieves_mixed_documents_through_read_only_knowledge_mcp() {
@@ -1626,6 +1636,10 @@ async fn configured_peer(
             instance_id: None,
             id: if mode.starts_with("deveco-") {
                 "deveco"
+            } else if mode.starts_with("cline-") {
+                "cline"
+            } else if mode.starts_with("hermes-") {
+                "hermes"
             } else if mode.starts_with("antigravity-") {
                 "antigravity"
             } else {
@@ -1686,6 +1700,10 @@ async fn configured_peer(
                 base_url: "http://127.0.0.1:1/v1".into(),
                 model: "fixture".into(),
                 has_key: true,
+                headers: std::collections::BTreeMap::from([
+                    ("X-Model-Credential".into(), "fixture-header-secret".into()),
+                    ("X-Protocol-Version".into(), "1".into()),
+                ]),
             })
         } else {
             None
@@ -1750,7 +1768,7 @@ async fn deveco_acp_explains_agreement_refusals() {
         let events = collect(&p, rx, true).await;
         assert!(!events.iter().any(|event| event.kind == "text"));
         assert_eq!(events.last().unwrap().data, json!({
-            "status":"error", "error":crate::deveco_auth::AGREEMENT_REQUIRED
+            "status":"error", "error":crate::deveco_agreement::AGREEMENT_REQUIRED
         }));
     }
     let (p, rx) = peer("acp", "deveco-quoted-agreement", None).await;
@@ -2012,10 +2030,16 @@ async fn crashes_are_errors_and_cancellation_settles_pending_rpc() {
 #[tokio::test]
 async fn codex_custom_profile_is_passed_to_child_without_global_config_changes() {
     let (p, rx) = peer("codex", "profile", None).await;
-    assert_eq!(
-        collect(&p, rx, true).await.last().unwrap().data["status"],
-        "completed"
-    );
+    p.emit("notice", json!({"message":"Credential fixture-header-secret rejected"}));
+    p.emit("log", json!({"text":format!("{}fixture-header-secret", "x".repeat(3991))}));
+    p.emit("text", json!({"id":"header-test", "text":"Step 1", "delta":false}));
+    let events = collect(&p, rx, true).await;
+    assert_eq!(events.last().unwrap().data["status"], "completed");
+    assert!(events.iter().any(|event| event.kind == "notice"
+        && event.data["message"] == "Credential [redacted] rejected"));
+    assert!(events.iter().any(|event| event.kind == "log"
+        && event.data["text"].as_str().is_some_and(|line| line.len() == 4000 && !line.contains("fixture-"))));
+    assert!(events.iter().any(|event| event.kind == "text" && event.data["text"] == "Step 1"));
 }
 
 #[tokio::test]
@@ -2739,7 +2763,7 @@ async fn silent_model_watchdog_closes_the_turn_without_replaying_tools() {
         Arc::new(move |e| {
             let _ = tx.send(e);
         }),
-        None,
+
         false,
         None,
     )
@@ -2787,7 +2811,7 @@ async fn upstream_502_watchdog_reports_the_cause_and_never_replays_the_failed_tu
     let fixture=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/connection-peer.mjs");
     let request:RunRequest=serde_json::from_value(json!({"runId":"connection-test","sessionId":"connection-test","cwd":root,"prompt":"HOLD","agent":{"id":"connection-test","name":"connection-test","protocol":"codex","command":"node","args":[fixture],"env":{"LUMO_QA_CONNECTION_LOG":log}}})).unwrap();
     let (tx,mut rx)=mpsc::unbounded_channel();
-    let p=launch_context(request,None,std::env::var("PATH").unwrap(),Arc::new(move|e|{let _=tx.send(e);}),None,false,None).await.unwrap();
+    let p=launch_context(request,None,std::env::var("PATH").unwrap(),Arc::new(move|e|{let _=tx.send(e);}),false,None).await.unwrap();
     execute(p.clone()).await.unwrap();
     timeout(Duration::from_secs(5),async{while let Some(event)=rx.recv().await{if event.kind=="text"{break}}}).await.unwrap();
     p.emit("notice",json!({"willRetry":true,"error":{"message":"Reconnecting... 1/5","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":502}}}}));
@@ -2850,4 +2874,23 @@ setTimeout(() => process.exit(0), 20000);"#,
     let released = std::net::TcpListener::bind(addr);
     let _ = std::fs::remove_dir_all(root);
     released.expect("stopped launcher left a live worker holding the session");
+}
+
+#[tokio::test]
+async fn cline_empty_end_turn_is_an_error_instead_of_a_successful_blank_reply() {
+    let (p, rx) = peer("acp", "cline-empty", None).await;
+    let events = collect(&p, rx, true).await;
+    let result = &events.last().unwrap().data;
+    assert_eq!(result["status"], "error");
+    assert!(result["error"].as_str().unwrap().contains("模型额度"));
+}
+
+#[tokio::test]
+async fn hermes_busy_session_reports_the_running_task_instead_of_internal_error() {
+    let (p, rx) = peer("acp", "hermes-busy", None).await;
+    let events = collect(&p, rx, true).await;
+    let result = &events.last().unwrap().data;
+    assert_eq!(result["status"], "error");
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("上一轮任务仍在后台运行"), "{error}");
 }
