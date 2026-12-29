@@ -479,12 +479,7 @@ async fn start(
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
             #[cfg(windows)]
-            {
-                let _ = tokio::process::Command::new("taskkill.exe")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .output()
-                    .await;
-            }
+            crate::cli_process::stop_windows_tree(&mut child).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
@@ -612,7 +607,7 @@ pub async fn editor_extensions_action(
             }
             args["path"] = json!(file.to_string_lossy());
         }
-        "save" | "extensions" | "gitlens" | "search" | "editor" | "clear" | "theme" | "diagnostics" | "terminalLayout" | "dock" => {}
+        "save" | "extensions" | "gitlens" | "gitlensRefresh" | "search" | "editor" | "clear" | "theme" | "diagnostics" | "terminalLayout" | "dock" => {}
         _ => return Err("不支持的编辑器操作".into()),
     }
     bridge::request(&editor, &action, args).await
