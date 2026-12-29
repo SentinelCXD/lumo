@@ -106,11 +106,13 @@ export const AGENTS: Agent[] = [
       ["dsh", "DeepSeek Harness", "dsh", ["--profile", "acp"], "acp"],
       ["zcode", "ZCode", "zcode", ["app-server"], "zcode"],
       ["openclaude", "OpenClaude", "openclaude", [], "claude"],
+      ["pi-roam", "Pi Roam", "pi-roam", [], "acp"],
       ["pi", "Pi (ACP)", "pi-acp", [], "acp"],
       ["omp", "oh-my-pi", "omp", ["acp"], "acp"],
       ["hermes", "Hermes Agent", "hermes", ["acp"], "acp"],
       ["cline", "Cline", "cline", ["--acp"], "acp"],
       ["kimi", "Kimi", "kimi", ["acp"], "acp"],
+      ["kimi-code", "Kimi Code", "kimi", ["acp"], "acp"],
     ] as const
   ).map(([id, name, command, args, protocol]) => ({
     id,
@@ -121,11 +123,15 @@ export const AGENTS: Agent[] = [
     env: {},
     color: "#767676",
     description:
-      protocol === "zcode"
-        ? "ZCode Protocol v1"
-        : protocol === "claude"
-          ? "Claude stream-json"
-          : "Agent Client Protocol",
+      id === "pi-roam"
+        ? "官方 Pi Roam · 沿用桌面版账号与模型"
+        : id === "kimi-code"
+          ? "Kimi Code · MCP 与 Skill"
+          : protocol === "zcode"
+            ? "ZCode Protocol v1"
+            : protocol === "claude"
+              ? "Claude stream-json"
+              : "Agent Client Protocol",
   })),
 ];
 export const initial: Snapshot = {

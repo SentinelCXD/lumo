@@ -140,6 +140,22 @@ pub fn connection_stamp(
         .map(|(_, directory)| directory.clone())
         .collect::<Vec<_>>();
     if agent.instance_id.is_none() {
+        if agent.id == "cline" && agent.protocol == "acp" {
+            for path in [
+                crate::desktop_agents::cline_settings_path(agent, Some(cwd))?,
+                crate::desktop_agents::cline::mcp_settings_path(agent, Some(cwd))?,
+            ] {
+                digest.update(path.to_string_lossy().as_bytes());
+                match fs::read(path) {
+                    Ok(bytes) => {
+                        digest.update([1]);
+                        digest.update(bytes);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => digest.update([0]),
+                    Err(_) => return Err("无法校验 Cline 配置，请检查配置目录的访问权限。".into()),
+                }
+            }
+        }
         let home = crate::user_home::directory()?;
         let configuration_root = if agent.protocol == "codex" {
             agent
@@ -246,6 +262,7 @@ pub fn connection_stamp(
     }
     for path in std::iter::once(&agent.command).chain(agent.args.iter()) {
         if let Ok(metadata) = fs::metadata(path) {
+            if !metadata.is_file() { continue; }
             digest.update(path);
             digest.update(metadata.len().to_le_bytes());
             if let Ok(time) = metadata.modified().and_then(|time| {
@@ -693,6 +710,19 @@ mod tests {
 #[cfg(test)]
 mod settings_refresh_tests {
     use super::*;
+    #[test]
+    fn native_session_directory_writes_do_not_change_connection_identity() {
+        let root = crate::data_paths::scratch(&format!("session-stamp-{}", uuid::Uuid::new_v4())).unwrap();
+        let sessions = root.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let agent = serde_json::from_value(serde_json::json!({
+            "id":"pi-roam", "name":"Pi Roam", "protocol":"acp", "command":"node",
+            "args":["bridge",sessions]
+        })).unwrap();
+        let before = connection_stamp(&agent, &None, root.path()).unwrap();
+        fs::write(sessions.join("transcript"), "a completed turn").unwrap();
+        assert_eq!(before, connection_stamp(&agent, &None, root.path()).unwrap());
+    }
     #[test]
     fn acp_cursor_configuration_and_external_login_changes_invalidate_connection_identity() {
         let root=std::env::temp_dir().join(format!("lumo-cursor-stamp-{}",uuid::Uuid::new_v4()));

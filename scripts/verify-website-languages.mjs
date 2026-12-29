@@ -8,9 +8,8 @@ import { chromium, webkit } from "playwright";
 const origin = process.env.LUMO_WEB_TEST_ORIGIN ?? "http://127.0.0.1:1430";
 const screenshotDir = process.env.LUMO_WEB_TEST_SCREENSHOTS;
 const useWebKit = process.env.LUMO_WEB_TEST_WEBKIT === "1";
-const filingMode = process.env.VITE_LUMO_FILING_MODE !== "false";
-const developer = !filingMode && process.env.VITE_LUMO_PUBLIC_PLATFORM_FEATURES === "true";
-const marketplace = !filingMode && process.env.VITE_LUMO_PUBLIC_MARKETPLACE === "true";
+const developer = (process.env.VITE_LUMO_PUBLIC_PLATFORM_FEATURES ?? "true") === "true";
+const marketplace = (process.env.VITE_LUMO_PUBLIC_MARKETPLACE ?? "true") === "true";
 const engines = process.env.LUMO_QA_PLAYWRIGHT
   ? await import(pathToFileURL(resolve(process.env.LUMO_QA_PLAYWRIGHT)).href)
   : { chromium, webkit };
@@ -52,6 +51,11 @@ const artifacts = [
   ["mac-x64", "Lumo-x64.zip"],
   ["windows-x64", "Lumo-x64.exe"],
   ["android", "Lumo-arm64.apk"],
+  ...["x64", "arm64"].flatMap((arch) => [
+    [`linux-${arch}-appimage`, `Lumo-${arch}.appimage`],
+    [`linux-${arch}-deb`, `lumo-server-${arch}.deb`],
+    [`linux-${arch}-tar-gz`, `lumo-server-${arch}.tar.gz`],
+  ]),
 ].map(([platform, filename]) => ({
   platform,
   url: `/downloads/${filename}`,
@@ -242,6 +246,90 @@ async function inspectEnglish(page, name) {
   assert.deepEqual(untranslated, [], `${name} contains untranslated product UI text`);
 }
 
+async function checkLinuxDownloads(page, english) {
+  const link = page.locator("main a.download-action");
+  for (const [platform, arch] of [
+    ["linux-x64", "x64"],
+    ["linux-arm64", "arm64"],
+  ]) {
+    await page.goto(`${origin}/download?platform=${platform}`);
+    await link.waitFor();
+    assert.equal(await link.getAttribute("href"), `/downloads/Lumo-${arch}.appimage`);
+    assert.match(await link.innerText(), english ? /Linux Desktop/ : /Linux 桌面版/);
+    const guide = page.getByRole("link", {
+      name: english ? "AppImage installation and CLI guide" : "查看 AppImage 安装与命令行指南",
+    });
+    assert.equal(await guide.getAttribute("href"), "/docs/guide/headless");
+    await page.getByText("./FILE.AppImage --help", { exact: true }).waitFor();
+    for (const [label, extension] of [
+      ["DEB", "deb"],
+      ["tar.gz", "tar.gz"],
+    ]) {
+      const format = page.getByRole("button", { name: `${label} · Server` });
+      await format.click();
+      assert.equal(await format.getAttribute("aria-pressed"), "true");
+      assert.equal(await link.getAttribute("href"), `/downloads/lumo-server-${arch}.${extension}`);
+      assert.match(await link.innerText(), /Linux Server/);
+      await assertFits(page, `${platform} ${label}`);
+    }
+    if (english) await inspectEnglish(page, platform);
+  }
+  await page.goto(`${origin}/download?platform=linux-arm64&package=deb`);
+  await link.waitFor();
+  assert.equal(await link.getAttribute("href"), "/downloads/lumo-server-arm64.deb");
+  await page.goto(`${origin}/docs/guide/headless`);
+  await page
+    .getByRole("heading", {
+      name: english ? "Headless Host and CLI" : "Headless Host 与命令行",
+    })
+    .waitFor();
+  await page.getByText("APPIMAGE_EXTRACT_AND_RUN=1 ./FILE.AppImage", { exact: true }).waitFor();
+  await page.getByText("lumo serve", { exact: true }).waitFor();
+}
+
+async function checkHeadlessDownload(page) {
+  const stable = artifacts
+    .filter(({ platform }) => platform.startsWith("mac-"))
+    .map((item) => ({
+      ...item,
+      version: "0.3.7",
+      preview: false,
+    }));
+  const beta = artifacts.map((item) => ({
+    ...item,
+    version: "0.4.0-beta",
+    downloadUrl: `https://github.com/bubugx/lumo/releases/download/v0.4.0-beta/${item.url.split("/").pop()}`,
+  }));
+  const stableRoute = (route) => route.fulfill({ json: { artifacts: stable } });
+  const previewRoute = (route) => route.fulfill({ json: { artifacts: beta } });
+  await page.route("**/downloads/latest.json", stableRoute);
+  await page.route("**/downloads/preview.json", previewRoute);
+  try {
+    for (const platform of ["mac-arm64", "mac-x64", "windows-x64", "linux-arm64", "linux-x64"]) {
+      await page.goto(`${origin}/download?platform=${platform}`);
+      const entry = page.getByRole("link", { name: "Get v0.4.0-beta with the Headless CLI" });
+      await entry.click();
+      const appImage = platform.startsWith("linux");
+      assert.equal(new URL(page.url()).searchParams.get("platform"), platform);
+      assert.equal(new URL(page.url()).searchParams.get("channel"), "beta");
+      const artifact = beta.find(
+        (item) => item.platform === (appImage ? `${platform}-appimage` : platform),
+      );
+      await page.getByText("Includes the Headless CLI with host and connect commands.").waitFor();
+      assert.equal(
+        await page.locator("main a.download-action").getAttribute("href"),
+        artifact.downloadUrl,
+      );
+    }
+    await page.goto(`${origin}/download?platform=android&channel=beta`);
+    await page.locator("main a.download-action").waitFor();
+    assert.equal(await page.getByText("Includes the Headless CLI", { exact: false }).count(), 0);
+  } finally {
+    await page.unroute("**/downloads/latest.json", stableRoute);
+    await page.unroute("**/downloads/preview.json", previewRoute);
+  }
+}
+
 try {
   const { session, page } = await context("fr-FR");
   for (const item of pages) {
@@ -345,8 +433,14 @@ try {
   await page.getByRole("link", { name: "Download for Windows · x64" }).waitFor();
   await page.getByRole("button", { name: "Android" }).click();
   await page.getByRole("link", { name: "Download for Android" }).waitFor();
+  await checkLinuxDownloads(page, true);
+  await checkHeadlessDownload(page);
+  await chooseWebsiteLanguage(page, "Website language", "简体中文");
+  await waitForLanguage(page, "zh-CN");
+  await checkLinuxDownloads(page, false);
+  await chooseWebsiteLanguage(page, "网站语言", "English");
   await page.route("**/downloads/latest.json", (route) => route.fulfill({ status: 503 }));
-  await page.reload();
+  await page.goto(`${origin}/download?platform=linux-arm64`);
   await page.getByText("Download information couldn’t be loaded.", { exact: false }).waitFor();
 
   if (marketplace) {

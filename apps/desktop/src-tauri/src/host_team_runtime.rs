@@ -13,34 +13,36 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, State};
+use crate::worker_host::{Host, Services};
 use tokio::sync::{Mutex, Notify};
 #[derive(Default)]
 pub struct Runtime {
     workers: Mutex<HashSet<String>>,
     pub changed: Notify,
 }
-pub fn start(app: AppHandle, id: String) {
-    let runtime = app.state::<Arc<Runtime>>().inner().clone();
-    tauri::async_runtime::spawn(async move {
+pub fn start(app: Host, id: String) {
+    let runtime = app.team();
+    crate::worker_host::spawn(async move {
         if !runtime.workers.lock().await.insert(id.clone()) {
             runtime.changed.notify_waiters();
             return;
         }
         if drive(&app, &id).await.is_err() {
-            let db = app.state::<crate::Hub>().host.clone();
+            let db = app.store();
             let key = id.clone();
             if let Ok(Ok((value, events))) =
-                tauri::async_runtime::spawn_blocking(move || host_team::fail(&db, &key)).await
+                tokio::task::spawn_blocking(move || host_team::fail(&db, &key)).await
             {
                 host_execution::publish(&app, events);
                 stop(&app, &value).await;
             }
         }
         runtime.workers.lock().await.remove(&id);
-        let db = app.state::<crate::Hub>().host.clone();
+        let db = app.store();
         let key = id.clone();
-        let needs = tauri::async_runtime::spawn_blocking(move || host_team::get(&db, &key))
+        let needs = tokio::task::spawn_blocking(move || host_team::get(&db, &key))
             .await
             .ok()
             .and_then(Result::ok)
@@ -50,21 +52,21 @@ pub fn start(app: AppHandle, id: String) {
         }
     });
 }
-async fn stop(app: &AppHandle, value: &Workflow) {
+async fn stop(app: &Host, value: &Workflow) {
     for a in &value.active {
-        let _ = crate::stop_agent(app.clone(), a.run_id.clone()).await;
+        let _ = app.stop(a.run_id.clone()).await;
     }
 }
-async fn read(app: &AppHandle, id: &str) -> Result<Workflow, String> {
-    let db = app.state::<crate::Hub>().host.clone();
+async fn read(app: &Host, id: &str) -> Result<Workflow, String> {
+    let db = app.store();
     let id = id.to_owned();
-    tauri::async_runtime::spawn_blocking(move || host_team::get(&db, &id))
+    tokio::task::spawn_blocking(move || host_team::get(&db, &id))
         .await
         .map_err(database)?
 }
-async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
-    let store = app.state::<crate::Hub>().host.clone();
-    let runtime = app.state::<Arc<Runtime>>().inner().clone();
+async fn drive(app: &Host, id: &str) -> Result<(), String> {
+    let store = app.store();
+    let runtime = app.team();
     let mut samples: HashMap<String, (Option<Watch>, Option<String>)> = HashMap::new();
     let mut launches = tokio::task::JoinSet::<Result<Option<(String, Watch)>, String>>::new();
     let mut handoffs = tokio::task::JoinSet::new();
@@ -88,8 +90,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
             // Steering is cooperative and never races a known running tool or
             // approval. Its RPC runs independently from this team's actor.
             let process = app
-                .state::<crate::Hub>()
-                .runs
+                .runs()
                 .lock()
                 .await
                 .get(&a.run_id)
@@ -106,7 +107,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
                 if let Some(guidance)=scoped {
                     if process.checkpoint_ready().await&&process.checkpoint_safe() {
                         let db=store.clone();let key=id.to_owned();let guidance_id=guidance.id.clone();
-                        let (claimed,events)=tauri::async_runtime::spawn_blocking(move||host_team::collaboration::guidance_state(&db,&key,&guidance_id,"queued","steering")).await.map_err(database)??;
+                        let (claimed,events)=tokio::task::spawn_blocking(move||host_team::collaboration::guidance_state(&db,&key,&guidance_id,"queued","steering")).await.map_err(database)??;
                         host_execution::publish(app,events);
                         if claimed {
                             let app=app.clone();let db=store.clone();let key=id.to_owned();let process=process.clone();
@@ -116,7 +117,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
                                 let delivered=crate::engine::steer(process.clone(),text,attachments).await;
                                 let next=if delivered.is_ok(){"steered"}else{"delivery-uncertain"};
                                 let guidance_id=guidance.id.clone();
-                                if let Ok(Ok((_,events)))=tauri::async_runtime::spawn_blocking(move||host_team::collaboration::guidance_state(&db,&key,&guidance_id,"steering",next)).await {host_execution::publish(&app,events);}
+                                if let Ok(Ok((_,events)))=tokio::task::spawn_blocking(move||host_team::collaboration::guidance_state(&db,&key,&guidance_id,"steering",next)).await {host_execution::publish(&app,events);}
                                 if delivered.is_err() {process.emit("notice",json!({"code":"task_guidance_queued","message":"本任务补充投递未确认，已持久保存；将在本任务阶段接续中使用，未调整其他任务"}));}
                             });
                         }
@@ -132,7 +133,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
                     let db = store.clone();
                     let key = id.to_owned();
                     let run = a.run_id.clone();
-                    let claimed = tauri::async_runtime::spawn_blocking(move || {
+                    let claimed = tokio::task::spawn_blocking(move || {
                         host_team::request_checkpoint(&db, &key, &run, revision)
                     })
                     .await
@@ -152,7 +153,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
             let db = store.clone();
             let run = a.run_id.clone();
             let inactive = value.cleared || value.spec.team.status != "active";
-            let result = tauri::async_runtime::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 if inactive && db.get(&run)?.is_none() {
                     return Ok(Some(TurnResult {
                         status: "cancelled".into(),
@@ -178,7 +179,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
                 let key = id.to_owned();
                 let run = a.run_id.clone();
                 let capture_result = result.clone();
-                match tauri::async_runtime::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || {
                     host_team::collaboration::capture(&db, &key, &run, &capture_result)
                 }).await.map_err(database)? {
                     Ok(records) => host_execution::publish(app, records),
@@ -190,7 +191,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
                 let db = store.clone();
                 let key = id.to_owned();
                 let run = a.run_id.clone();
-                let records = tauri::async_runtime::spawn_blocking(move || {
+                let records = tokio::task::spawn_blocking(move || {
                     host_team::finish(&db, &key, &run, result)
                 })
                 .await
@@ -212,7 +213,7 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
             let db = store.clone();
             let key = id.to_owned();
             let launch =
-                tauri::async_runtime::spawn_blocking(move || host_team::dispatch(&db, &key))
+                tokio::task::spawn_blocking(move || host_team::dispatch(&db, &key))
                     .await
                     .map_err(database)??;
             if let Some(launch) = launch {
@@ -245,11 +246,11 @@ async fn drive(app: &AppHandle, id: &str) -> Result<(), String> {
 /// The actor owns reservations; this future owns only preparation and launch.
 /// Recheck after preparation so pause/clear cannot resurrect a cancelled slot.
 async fn launch_member(
-    app: &AppHandle,
+    app: &Host,
     id: &str,
     mut launch: host_team::Launch,
 ) -> Result<Option<(String, Watch)>, String> {
-    let store = app.state::<crate::Hub>().host.clone();
+    let store = app.store();
     let run = launch.attempt.run_id.clone();
     let current = read(app, id).await?;
     if !launch_allowed(&current, &run) {
@@ -258,7 +259,7 @@ async fn launch_member(
     let db = store.clone();
     let key = id.to_owned();
     let preparing_run = run.clone();
-    let prepared = tauri::async_runtime::spawn_blocking(move || {
+    let prepared = tokio::task::spawn_blocking(move || {
         host_team::collaboration::prepare(&db, &key, &preparing_run)
     }).await.map_err(database)?;
     match prepared {
@@ -269,11 +270,8 @@ async fn launch_member(
             // directory references captured before isolation was prepared.
             // Rebase project-local paths to this execution's actual copy;
             // resources outside the project keep their explicit authorization.
-            launch.request.instructions=rebase_project_references(&launch.request.instructions,&original,&launch.request.cwd);
+            rebase_project_resources(&mut launch.request, &original);
             launch.request.prompt=rebase_project_references(&launch.request.prompt,&original,&launch.request.cwd);
-            launch.request.project_file=launch.request.project_file.map(|path| {
-                if path==original||path.starts_with(&(original.clone()+"/")) {path.replacen(&original,&launch.request.cwd,1)}else{path}
-            });
             launch.request.prompt = launch.request.prompt.replace(
                 &format!("以 {original} 解析相对路径"),
                 &format!("以 {} 解析相对路径", launch.request.cwd),
@@ -291,7 +289,7 @@ async fn launch_member(
             let db = store.clone();
             let key = id.to_owned();
             let failed_run = run.clone();
-            let records = tauri::async_runtime::spawn_blocking(move || host_team::finish(
+            let records = tokio::task::spawn_blocking(move || host_team::finish(
                 &db, &key, &failed_run,
                 TurnResult { status: "failed".into(), text: format!("未启动执行：{error}"), thread: None, goal: None },
             )).await.map_err(database)??;
@@ -314,7 +312,7 @@ async fn launch_member(
             let db = store.clone();
             let key = id.to_owned();
             let run = run.clone();
-            tauri::async_runtime::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 host_team::baseline(&db, &key, &run, before)
             })
             .await
@@ -340,17 +338,17 @@ async fn launch_member(
         }
     }
     let db=store.clone();let key=id.to_owned();let checking_run=run.clone();
-    let (allowed,events)=tauri::async_runtime::spawn_blocking(move||host_team::role_policy::check_launch(&db,&key,&checking_run)).await.map_err(database)??;
+    let (allowed,events)=tokio::task::spawn_blocking(move||host_team::role_policy::check_launch(&db,&key,&checking_run)).await.map_err(database)??;
     host_execution::publish(app,events);
     if !allowed {return Ok(None);}
-    if crate::run_agent(app.clone(), app.state::<crate::Hub>(), launch.request, None)
+    if app.run(launch.request)
         .await
         .is_err()
     {
         let db = store.clone();
         let key = id.to_owned();
         let run = run.clone();
-        let records = tauri::async_runtime::spawn_blocking(move || {
+        let records = tokio::task::spawn_blocking(move || {
             host_team::finish(
                 &db,
                 &key,
@@ -369,7 +367,7 @@ async fn launch_member(
     }
     // A control command may race the final registration in run_agent.
     if !launch_allowed(&read(app, id).await?, &run) {
-        let _ = crate::stop_agent(app.clone(), run).await;
+        let _ = app.stop(run).await;
         return Ok(None);
     }
     Ok(watch.map(|watch| (run, watch)))
@@ -394,6 +392,140 @@ fn rebase_project_references(text:&str,source:&str,target:&str)->String {
     result.push_str(&text[offset..]);result
 }
 
+fn rebase_project_resources(request: &mut crate::types::RunRequest, source: &str) {
+    request.instructions = rebase_project_instructions(&request.instructions, source, &request.cwd);
+    if let Some(file) = &mut request.project_file {
+        if let Some(mapped) = rebase_project_file(file, source, &request.cwd) {
+            *file = mapped;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_relative<'a>(path: &'a std::path::Path, root: &std::path::Path) -> Option<&'a std::path::Path> {
+    use std::path::{Component::Prefix, Prefix::*};
+    let mut parts = path.components();
+    let mut roots = root.components();
+    let (Some(Prefix(a)), Some(Prefix(b))) = (parts.next(), roots.next()) else {
+        return path.strip_prefix(root).ok();
+    };
+    match (a.kind(), b.kind()) {
+        (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) if a.eq_ignore_ascii_case(&b) => {}
+        (UNC(a, s) | VerbatimUNC(a, s), UNC(b, t) | VerbatimUNC(b, t))
+            if a.eq_ignore_ascii_case(b) && s.eq_ignore_ascii_case(t) => {}
+        _ => return None,
+    }
+    let mut case_differs = false;
+    for expected in roots {
+        let actual = parts.next()?;
+        if actual != expected {
+            let (a, b) = (actual.as_os_str(), expected.as_os_str());
+            if !a.eq_ignore_ascii_case(b) {
+                // Unicode case mappings can expand (ß -> SS). They only select
+                // candidates; the real directory identity is checked below.
+                let (a, b) = (a.to_str()?, b.to_str()?);
+                if (a.is_ascii() && b.is_ascii()) || a.to_uppercase() != b.to_uppercase() {
+                    return None;
+                }
+            }
+            case_differs = true;
+        }
+    }
+    // Only verify the root. The requested file itself may not exist yet.
+    if case_differs {
+        let parent = path.ancestors().nth(parts.clone().count())?;
+        if parent.canonicalize().ok()? != root.canonicalize().ok()? {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
+fn rebase_project_file(path: &str, source: &str, target: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Path};
+        let (path, source, target) = (Path::new(path), Path::new(source), Path::new(target));
+        let relative = windows_relative(path, source)?;
+        if windows_relative(target, source).is_some_and(|p| !p.as_os_str().is_empty())
+            && windows_relative(path, target).is_some()
+        {
+            return None;
+        }
+        if relative.as_os_str().is_empty() {
+            return Some(target.to_string_lossy().into_owned());
+        }
+        if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+            return None;
+        }
+        Some(target.join(relative).to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        let suffix = path.strip_prefix(source)?;
+        (suffix.is_empty() || suffix.starts_with('/')).then(|| format!("{target}{suffix}"))
+    }
+}
+
+#[cfg(not(windows))]
+use self::rebase_project_references as rebase_project_instructions;
+
+// Both the desktop composer and Host serialize these paths as JSON strings.
+// Interpret only their generated fields, never arbitrary quoted text in a user prompt.
+#[cfg(windows)]
+fn rebase_project_instructions(text: &str, source: &str, target: &str) -> String {
+    if source == target {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut heading = "";
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("## ") || line.trim().is_empty() {
+            heading = line.trim_end();
+        }
+        let paths = match heading {
+            "## 项目范围" => line
+                .strip_prefix("- 用户引用的项目目录：")
+                .or_else(|| line.strip_prefix("- 当前会话以文件 ")),
+            "## 当前任务的工作目录" => line.strip_prefix("- ").and_then(|item| {
+                let (name, _) = item.split_once('"')?;
+                name.ends_with('：').then(|| &item[name.len()..])
+            }),
+            _ => None,
+        };
+        let Some(mut rest) = paths else {
+            if line.contains(source) {
+                output.push_str(&rebase_project_references(line, source, target));
+            } else {
+                output.push_str(line);
+            }
+            continue;
+        };
+        output.push_str(&line[..line.len() - rest.len()]);
+        // Directory names may themselves contain the list separator.
+        while rest.starts_with('"') {
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let Some(Ok(path)) = strings.next() else {
+                break;
+            };
+            let (original, suffix) = rest.split_at(strings.byte_offset());
+            if let Some(mapped) = rebase_project_file(&path, source, target) {
+                output.push_str(&serde_json::json!(mapped).to_string());
+            } else {
+                output.push_str(original);
+            }
+            rest = suffix;
+            let Some(next) = rest.strip_prefix('、') else {
+                break;
+            };
+            output.push('、');
+            rest = next;
+        }
+        output.push_str(rest);
+    }
+    output
+}
+
 #[cfg(test)]
 mod collaboration_path_tests {
     use super::rebase_project_references;
@@ -407,9 +539,123 @@ mod collaboration_path_tests {
         assert!(actual.contains("/tmp/project-sibling/input"));
         assert!(actual.contains("`/private/workcopy`"));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workcopy_rebases_only_local_paths_in_generated_fields() {
+        use serde_json::json;
+        let source = r"D:\项目 A";
+        let target = r"D:\协作 B";
+        let instructions = |root: &str| {
+            let child = json!(format!(r"{root}\docs、资料"));
+            let file = json!(format!(r"{root}\文件.txt"));
+            let neighbor = json!(r"D:\项目 A-old\docs");
+            let original = json!(source);
+            let directory = json!(root);
+            format!(
+                "## 角色与职责\n保留示例 {original}\n\n\
+                 ## 当前任务的工作目录\n- 项目：主目录：{directory}\n- 依赖：{neighbor}\n\n\
+                 ## 项目范围\n- 当前会话以文件 {file} 为起点。\n\
+                 - 用户引用的项目目录：{child}、{neighbor}、{directory}。按任务需要读取。"
+            )
+        };
+        let actual = super::rebase_project_instructions(&instructions(source), source, target);
+        assert_eq!(actual, instructions(target));
+        assert_eq!(super::rebase_project_instructions(&actual, source, target), actual);
+        assert_eq!(
+            super::rebase_project_file(r"D:\项目 A\文件.txt", source, target).as_deref(),
+            Some(r"D:\协作 B\文件.txt")
+        );
+        assert!(super::rebase_project_file(r"D:\项目 A\..\other", source, target).is_none());
+        assert!(super::rebase_project_file(r"D:\项目 A-old\docs", source, target).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_aliases_respect_share_boundaries_and_nested_workcopies() {
+        let plain = r"\\server\share\project";
+        let verbatim = r"\\?\UNC\server\share\project";
+        let copy = r"\\server\share\project\copy";
+        for (source, alias) in [(plain, verbatim), (verbatim, plain)] {
+            let mapped = super::rebase_project_file(&format!(r"{alias}\new.txt"), source, copy);
+            assert_eq!(mapped.as_deref(), Some(r"\\server\share\project\copy\new.txt"));
+            assert!(super::rebase_project_file(&mapped.unwrap(), source, copy).is_none());
+            assert!(super::rebase_project_file(r"\\server\share-old\project\new.txt", source, copy).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unicode_root_aliases_require_the_same_directory_for_pending_files() {
+        use std::fs;
+        let temp = std::env::temp_dir().join(format!("lumo-unicode-{}", uuid::Uuid::new_v4()));
+        let copy = temp.join("copy");
+        for (source, alias) in [("Équipe", "équipe"), ("Straße", "STRASSE"), ("Équipe", "équipe-old")] {
+            let source = temp.join(source);
+            let alias = temp.join(alias);
+            fs::create_dir_all(&source).unwrap();
+            fs::create_dir_all(&alias).unwrap();
+            let pending = alias.join("out").join("new.txt");
+            let mapped = super::rebase_project_file(
+                pending.to_str().unwrap(), source.to_str().unwrap(), copy.to_str().unwrap(),
+            );
+            // Case-sensitive volumes can hold both spellings as separate directories.
+            if fs::canonicalize(&source).unwrap() == fs::canonicalize(&alias).unwrap() {
+                assert_eq!(mapped.as_deref(), copy.join("out").join("new.txt").to_str());
+            } else {
+                assert!(mapped.is_none());
+            }
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picker_paths_and_project_file_follow_the_final_workcopy() {
+        use serde_json::json;
+        use std::fs;
+        let temp = std::env::temp_dir().join(format!("lumo-rebase-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&temp).unwrap();
+        let temp = dunce::canonicalize(&temp).unwrap();
+        let source = temp.join("Project A");
+        let target = temp.join("copy");
+        let neighbor = temp.join("Project A-old");
+        fs::create_dir_all(source.join("资料")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&neighbor).unwrap();
+        fs::write(source.join("a.txt"), b"data").unwrap();
+        // inspect_attachment_path returns std::fs::canonicalize, including the verbatim prefix.
+        let selected = fs::canonicalize(source.join("资料")).unwrap();
+        let file = fs::canonicalize(source.join("a.txt")).unwrap();
+        let external = fs::canonicalize(neighbor).unwrap();
+        let instructions = |dir, file| format!(
+            "## 项目范围\n- 当前会话以文件 {} 为起点。\n- 用户引用的项目目录：{}、{}。",
+            json!(file), json!(dir), json!(external)
+        );
+        let mut request: crate::types::RunRequest = serde_json::from_value(json!({
+            "runId": "r", "sessionId": "s", "cwd": target, "prompt": "",
+            "agent": {"id": "a", "name": "A", "command": "a", "args": [], "protocol": "acp"},
+            "instructions": instructions(selected, file.clone()), "projectFile": file
+        })).unwrap();
+        super::rebase_project_resources(&mut request, source.to_str().unwrap());
+        assert_eq!(request.instructions, instructions(target.join("资料"), target.join("a.txt")));
+        assert_eq!(request.project_file.as_deref(), target.join("a.txt").to_str());
+
+        let alternate = temp.join("project a");
+        let future = alternate.join("out").join("new.txt");
+        let mapped = super::rebase_project_file(
+            future.to_str().unwrap(), source.to_str().unwrap(), target.to_str().unwrap(),
+        );
+        if fs::canonicalize(&alternate).ok() == fs::canonicalize(&source).ok() {
+            assert_eq!(mapped.as_deref(), target.join("out").join("new.txt").to_str());
+        } else {
+            assert!(mapped.is_none());
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
 }
 async fn capture(
-    app: &AppHandle,
+    app: &Host,
     store: &HostStore,
     value: &Workflow,
     a: &host_team::Attempt,
@@ -431,7 +677,7 @@ async fn capture(
     let cwd = host_team::collaboration::actual_target(value, &a.run_id)
         .map(|target| &target.working_directory).unwrap_or(template_cwd);
     let after = crate::git_changes_since(cwd.clone(), since).await.ok()?;
-    let _ = app.emit_to("main", "git-changes-observed", json!({"cwd":cwd}));
+    app.observed_git(cwd);
     let mut files = host_execution::file_delta(before, &after);
     if !task.paths.is_empty() {
         files.retain(|file| {
@@ -462,7 +708,7 @@ async fn capture(
     let db = store.clone();
     let id = value.spec.team.id.clone();
     let session = value.spec.session_id.clone();
-    let records = tauri::async_runtime::spawn_blocking(move || {
+    let records = tokio::task::spawn_blocking(move || {
         let mut db = db.connection()?;
         let tx = db.transaction().map_err(database)?;
         let e = event(&tx, &id, &session, "team.files", data, now())?;
@@ -475,6 +721,7 @@ async fn capture(
     host_execution::publish(app, records);
     Some(digest)
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn host_team_start(
     app: AppHandle,
@@ -483,7 +730,7 @@ pub async fn host_team_start(
 ) -> Result<Value, String> {
     let db = state.host.clone();
     let (value, events) =
-        tauri::async_runtime::spawn_blocking(move || host_team::submit(&db, spec))
+        tokio::task::spawn_blocking(move || host_team::submit(&db, spec))
             .await
             .map_err(database)??;
     let id = value.spec.team.id.clone();
@@ -491,15 +738,17 @@ pub async fn host_team_start(
     start(app, id);
     Ok(value.view())
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn host_team_list(state: State<'_, crate::Hub>) -> Result<Vec<Value>, String> {
     let db = state.host.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         Ok(host_team::list(&db)?.iter().map(Workflow::view).collect())
     })
     .await
     .map_err(database)?
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn host_team_control(
     app: AppHandle,
@@ -510,9 +759,21 @@ pub async fn host_team_control(
     action: String,
     user: Option<Value>,
 ) -> Result<Value, String> {
-    let db = state.host.clone();
+    let _ = state;
+    team_control(app, command_id, id, session_id, action, user).await
+}
+
+pub async fn team_control(
+    app: Host,
+    command_id: String,
+    id: String,
+    session_id: String,
+    action: String,
+    user: Option<Value>,
+) -> Result<Value, String> {
+    let db = app.store();
     let stop_members = ["pause", "clear"].contains(&action.as_str());
-    let (value, events) = tauri::async_runtime::spawn_blocking(move || {
+    let (value, events) = tokio::task::spawn_blocking(move || {
         host_team::control(&db, &command_id, &id, &session_id, &action, user)
     })
     .await
@@ -524,6 +785,7 @@ pub async fn host_team_control(
     start(app, value.spec.team.id.clone());
     Ok(value.view())
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn host_team_respond(
     app: AppHandle,
@@ -533,8 +795,19 @@ pub async fn host_team_respond(
     session_id: String,
     response: host_team::governance::Response,
 ) -> Result<Value, String> {
-    let db = state.host.clone();
-    let (value, events) = tauri::async_runtime::spawn_blocking(move || {
+    let _ = state;
+    team_respond(app, command_id, id, session_id, response).await
+}
+
+pub async fn team_respond(
+    app: Host,
+    command_id: String,
+    id: String,
+    session_id: String,
+    response: host_team::governance::Response,
+) -> Result<Value, String> {
+    let db = app.store();
+    let (value, events) = tokio::task::spawn_blocking(move || {
         host_team::governance::respond(&db, &command_id, &id, &session_id, response)
     })
     .await

@@ -7,7 +7,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { Check, Download, ExternalLink, Loader2, MoreHorizontal, Search, X } from "lucide-react";
 
 import { call, errorText, uid } from "../lib/bridge";
-import { useHub } from "../lib/store";
+import { invalidateAgentDetections, useHub } from "../lib/store";
 import { Menu, Select } from "./Select";
 import { InstallationProgress } from "./InstallationProgress";
 import { DevecoSetup } from "./DevecoSetup";
@@ -69,6 +69,11 @@ const actions: Record<string, string> = {
   },
 };
 
+// Installation plans and receipts keep the original `kimi` ID. Status and
+// login belong to the Kimi Code Agent, including when opening an old receipt.
+const runtimeAgentId = (installerId: string) =>
+  installerId === "kimi" ? "kimi-code" : installerId;
+
 /** Shared lifecycle UI; only catalog IDs, platform selections and reviewed
  * digests cross IPC. CLI host permissions remain separate from plugin grants. */
 export function CliManager({
@@ -87,10 +92,11 @@ export function CliManager({
   const [view, setView] = useState<"available" | "installed">("available");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("");
-  const installedAgent = agents.find((agent) => agent.id === selected);
+  const runtimeId = runtimeAgentId(selected);
+  const installedAgent = agents.find((agent) => agent.id === runtimeId);
   const launchLogin =
-    selected !== "deveco" &&
-    detections.some((item) => item.id === selected && item.readiness === "login_required");
+    runtimeId !== "deveco" &&
+    detections.some((item) => item.id === runtimeId && item.readiness === "login_required");
   const system = catalog?.system || "";
   const architecture = catalog?.architecture || "";
   const [method, setMethod] = useState("");
@@ -156,7 +162,9 @@ export function CliManager({
           working.current = true;
           setBusy("resume");
         } else {
-          const target = value.catalog.agents.find((item) => item.id === initialAgent);
+          const target = value.catalog.agents.find(
+            (item) => item.id === initialAgent || runtimeAgentId(item.id) === initialAgent,
+          );
           if (target) {
             const old = inventory.installations.find((item) => item.agentId === target.id);
             setView(
@@ -192,7 +200,7 @@ export function CliManager({
   const agent = catalog?.catalog.agents.find((a) => a.id === selected);
   const record = installed.find((a) => a.agentId === selected);
   const removable = record?.managed || record?.homebrew?.owned || record?.winget?.owned;
-  const detection = detections.find((d) => d.id === selected && d.installed);
+  const detection = detections.find((d) => d.id === runtimeId && d.installed);
   const localPath = discovered.find((d) => d.agentId === selected)?.path || detection?.path;
   const hostSelected = system === catalog?.system && architecture === catalog?.architecture;
   const present = new Set([
@@ -204,7 +212,11 @@ export function CliManager({
     hostSelected &&
     !present.has(id) &&
     detections.some(
-      (d) => d.id === id && d.desktopBundle && d.installed && d.readiness !== "unavailable",
+      (d) =>
+        d.id === runtimeAgentId(id) &&
+        d.desktopBundle &&
+        d.installed &&
+        d.readiness !== "unavailable",
     );
   const shown =
     catalog?.catalog.agents.filter(
@@ -289,12 +301,13 @@ export function CliManager({
       });
       if (result.phase === "cancelled") return;
       if (result.phase !== "succeeded") throw new Error(result.detail);
+      invalidateAgentDetections();
+      void useHub.getState().detect();
       if (mounted.current) {
         setPlan(undefined);
         await refresh();
         setView(plan.action === "remove" ? "available" : "installed");
       }
-      void useHub.getState().detect();
     } catch (e) {
       if (mounted.current) setError(errorText(e));
       // Admission can reject before a durable task is created (for example an
@@ -401,7 +414,7 @@ export function CliManager({
                             <>
                               <Check size={12} />
                               {old?.version ||
-                                detections.find((d) => d.id === a.id)?.version ||
+                                detections.find((d) => d.id === runtimeAgentId(a.id))?.version ||
                                 translate("本机已安装", "This computer is installed")}
                             </>
                           ) : supported && desktopDetected(a.id) ? (
@@ -707,6 +720,7 @@ export function CliManager({
                                         .catch((e) => {
                                           if (mounted.current) setError(errorText(e));
                                         });
+                                      invalidateAgentDetections();
                                       void useHub.getState().detect();
                                     }
                                   }}

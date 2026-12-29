@@ -1,0 +1,207 @@
+//! Local client transport for the single Lumo application instance.
+//! The same instance exposes this endpoint with a visible or hidden workbench.
+use crate::{
+    host_transport::{self, Endpoint},
+    remote_tasks,
+    Hub,
+};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tauri::{AppHandle, Manager};
+use tokio::net::TcpListener;
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub struct Presentation {
+    background: AtomicBool,
+    pub private_display: bool,
+    ready: AtomicBool,
+}
+impl Presentation {
+    pub fn new(background: bool, private_display: bool) -> Self {
+        Self {
+            background: AtomicBool::new(background),
+            private_display,
+            ready: AtomicBool::new(false),
+        }
+    }
+    pub fn background(&self) -> bool {
+        self.background.load(Ordering::Acquire)
+    }
+    pub fn reveal(&self) {
+        self.background.store(false, Ordering::Release);
+    }
+    pub fn workbench_loading(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+pub fn host_workbench_ready(
+    view: tauri::Webview,
+    state: tauri::State<'_, Presentation>,
+) -> Result<(), String> {
+    if view.label() != "main" {
+        return Err("只有工作台可以发布准备状态".into());
+    }
+    state.ready.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn remove_endpoint(root: &Path) {
+    let _ = std::fs::remove_file(Endpoint::path(root));
+}
+
+pub use crate::host_profile::configured_root as data_root;
+
+async fn dispatch(app: &AppHandle, method: &str, params: Value) -> Result<Value, String> {
+    match method {
+        "host.ping" => Ok(json!({"ok":true})),
+        "host.describe" => {
+            let store = app.state::<Hub>().host.clone();
+            let cursor = tokio::task::spawn_blocking(move || store.head())
+                .await
+                .map_err(|error| error.to_string())??;
+            let presentation = app.state::<Presentation>();
+            let visible = app
+                .get_webview_window("main")
+                .and_then(|window| window.is_visible().ok())
+                .unwrap_or(false);
+            Ok(json!({
+                "protocolVersion": 1,
+                "hostVersion": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "head": cursor,
+                "windowVisible": visible,
+                "privateDisplay": presentation.private_display,
+                "workbenchReady": presentation.ready.load(Ordering::Acquire),
+                "capabilities": [
+                    "host_rpc_v1",
+                    "project_create_v1",
+                    "remote_tasks_v1",
+                    "event_replay_v1",
+                    "background_runs_v1",
+                    "native_composer_v1",
+                    "native_conversations_v1"
+                ]
+            }))
+        }
+        "host.activate" => {
+            if app.state::<Presentation>().private_display {
+                return Ok(
+                    json!({"activated":false,"pid":std::process::id(),"privateDisplay":true}),
+                );
+            }
+            crate::focus_main(app.clone())?;
+            Ok(json!({"activated":true,"pid":std::process::id()}))
+        }
+        _ => remote_tasks::local_request(app, method, params).await,
+
+    }
+}
+
+fn shutdown(app: &AppHandle, code: i32) {
+    if !SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        #[cfg(windows)]
+        if app.state::<Presentation>().background() {
+            let app = app.clone();
+            // A detached Windows Host can stop accepting connections while
+            // its native event loop still holds the profile lease.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                crate::close_native_runtime(&app);
+                std::process::exit(code);
+            });
+        }
+        app.exit(code);
+    }
+}
+
+pub fn start(app: AppHandle, root: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        let result = serve(app.clone(), &root).await;
+        // Windows may terminate the native loop without delivering RunEvent::Exit
+        // in a noninteractive session. The app still owns the data lease here.
+        #[cfg(windows)]
+        remove_endpoint(&root);
+        match result {
+            Ok(()) => shutdown(&app, 0),
+            Err(error) => {
+                eprintln!("无法运行 Lumo Host：{error}");
+                shutdown(&app, 1);
+            }
+        }
+    });
+}
+
+async fn serve(app: AppHandle, root: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|error| error.to_string())?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| error.to_string())?;
+    let endpoint = Endpoint::new(
+        listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port(),
+    );
+    crate::storage::save(
+        &Endpoint::path(root),
+        &serde_json::to_value(&endpoint).map_err(|error| error.to_string())?,
+    )?;
+    let serve = host_transport::serve(listener, endpoint, move |method, params| {
+        let app = app.clone();
+        async move { dispatch(&app, &method, params).await }
+    });
+    #[cfg(unix)]
+    return tokio::select! {
+        result = serve => result,
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+    };
+    #[cfg(not(unix))]
+    serve.await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_file_is_private_and_versioned() {
+        let root =
+            std::env::temp_dir().join(format!("lumo-headless-endpoint-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let record = Endpoint::new(1234);
+        crate::storage::save(
+            &Endpoint::path(&root),
+            &serde_json::to_value(record).unwrap(),
+        )
+        .unwrap();
+        let parsed = Endpoint::read(&root).unwrap().public_info();
+        assert_eq!(parsed["protocol"], 1);
+        assert_eq!(parsed["transport"], "tcp-loopback");
+        assert!(parsed.get("token").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(Endpoint::path(&root))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

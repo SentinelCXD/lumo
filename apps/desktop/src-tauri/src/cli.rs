@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 pub(crate) mod macos_command;
 
 struct CommandGroup {
@@ -19,10 +19,37 @@ struct CommandGroup {
 
 const COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
+        name: "serve",
+        configure: crate::headless_cli::serve_command,
+        run: crate::headless_cli::serve,
+    },
+    CommandGroup {
+        name: "connect",
+        configure: crate::headless_cli::connect_command,
+        run: crate::headless_cli::connect,
+    },
+    CommandGroup {
+        name: "host",
+        configure: crate::headless_cli::command,
+        run: crate::headless_cli::run,
+    },
+    CommandGroup {
+        name: "run",
+        configure: crate::headless_cli::run_command,
+        run: crate::headless_cli::run_task,
+    },
+    CommandGroup {
+        name: "chat",
+        configure: crate::headless_cli::chat_command,
+        run: crate::headless_cli::chat,
+    },
+    #[cfg(feature = "desktop")]
+    CommandGroup {
         name: "skill",
         configure: crate::skills::cli::command,
         run: crate::skills::cli::run,
     },
+    #[cfg(feature = "desktop")]
     CommandGroup {
         name: "plugin",
         configure: crate::skills::marketplace_cli::command,
@@ -35,18 +62,24 @@ type StdioHandler = fn(&[String]);
 // These arguments are also used by already configured MCP clients.
 const STDIO_COMMANDS: &[(&str, StdioHandler)] = &[
     ("--tools-mcp", |_| crate::tool_catalog::serve_stdio()),
+    #[cfg(feature = "desktop")]
     ("--knowledge-mcp", crate::knowledge::serve_stdio),
+    #[cfg(feature = "desktop")]
     ("--memory-mcp", crate::memory::serve_stdio),
+    #[cfg(feature = "desktop")]
     ("--plugin-mcp", crate::plugin_tools::serve_stdio),
+    #[cfg(feature = "desktop")]
     ("--browser-mcp", crate::browser_tools::serve_stdio),
 ];
 
 fn command() -> Command {
     Command::new("lumo")
-        .about("Lumo command-line tools")
+        .about("Run agent conversations and manage the local Lumo Host")
         .version(env!("CARGO_PKG_VERSION"))
         .subcommand_required(true)
-        .after_help("Run 'lumo <command> --help' for command-specific options and usage.")
+        .after_help(
+            "Examples:\n  lumo                         Open an interactive session in this directory\n  lumo host start              Start the Host in the background\n  lumo connect                 Open a session on the running Host\n  lumo host status --json      Check the Host from a script\n\nRun 'lumo help <command>' for command-specific options.",
+        )
         .arg(
             Arg::new("json")
                 .long("json")
@@ -72,8 +105,10 @@ impl Output {
         if json {
             serde_json::to_writer(&mut output, &self.data).map_err(|error| error.to_string())?;
             writeln!(output).map_err(|error| error.to_string())
-        } else {
+        } else if !self.text.is_empty() {
             writeln!(output, "{}", self.text).map_err(|error| error.to_string())
+        } else {
+            Ok(())
         }
     }
 }
@@ -89,17 +124,21 @@ pub(crate) fn block_on<T>(future: impl Future<Output = Result<T, String>>) -> Re
 enum Launch {
     Desktop,
     Command,
+    Interactive,
     Stdio(StdioHandler),
 }
 
 fn launch(args: &[OsString], from_terminal: impl FnOnce() -> bool) -> Launch {
     let Some(first) = args.first() else {
         return if from_terminal() {
-            Launch::Command
+            Launch::Interactive
         } else {
             Launch::Desktop
         };
     };
+    if args.len() == 1 && first == "--cli" {
+        return Launch::Interactive;
+    }
     if first == "--background"
         || cfg!(target_os = "macos") && first.to_string_lossy().starts_with("-psn_")
     {
@@ -112,6 +151,15 @@ fn launch(args: &[OsString], from_terminal: impl FnOnce() -> bool) -> Launch {
 }
 
 fn invoked_from_terminal(program: Option<&OsStr>) -> bool {
+    // A Linux AppImage opens the desktop when launched without a command,
+    // including when it is started from a terminal.
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    if let Some(image) = std::env::var_os("APPIMAGE") {
+        if std::env::var_os("APPDIR").is_some() {
+            return Path::new(&image).file_name() == Some(OsStr::new("lumo"));
+        }
+    }
+
     // A shell invocation through PATH or the installed symlink can have
     // redirected streams. Finder and desktop shortcuts use the executable.
     if program.map(Path::new).is_some_and(|path| {
@@ -124,6 +172,7 @@ fn invoked_from_terminal(program: Option<&OsStr>) -> bool {
     }
 
     // The development runner opens the desktop from a terminal.
+    #[cfg(feature = "desktop")]
     if tauri::is_dev() && std::env::var_os("LUMO_DESKTOP_DEV_PLUGINS").is_some() {
         return false;
     }
@@ -137,9 +186,18 @@ fn invoked_from_terminal(program: Option<&OsStr>) -> bool {
 pub fn run() -> Option<ExitCode> {
     let mut process_args = std::env::args_os();
     let program = process_args.next();
-    let mut args: Vec<_> = process_args.collect();
+    let args: Vec<_> = process_args.collect();
     match launch(&args, || invoked_from_terminal(program.as_deref())) {
+        #[cfg(feature = "desktop")]
         Launch::Desktop => None,
+        Launch::Interactive | Launch::Desktop => {
+            attach_console();
+            Some(if interactive_terminal() {
+                exit(crate::headless_cli::chat_from_terminal(), false)
+            } else {
+                dispatch(vec!["--help".into()])
+            })
+        }
         Launch::Stdio(handler) => {
             let parsed = args
                 .into_iter()
@@ -156,34 +214,41 @@ pub fn run() -> Option<ExitCode> {
         }
         Launch::Command => {
             attach_console();
-            if args.is_empty() {
-                args.push("--help".into());
-            }
-            let matches = match command().no_binary_name(true).try_get_matches_from(args) {
-                Ok(matches) => matches,
-                Err(error) => {
-                    let code = error.exit_code();
-                    let _ = error.print();
-                    return Some(ExitCode::from(code as u8));
-                }
-            };
-            let (name, args) = matches.subcommand().expect("a command is required");
-            let group = COMMAND_GROUPS
-                .iter()
-                .find(|group| group.name == name)
-                .expect("the command was registered");
-            let result =
-                (group.run)(args).and_then(|output| output.write(matches.get_flag("json")));
-            Some(match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => failure(&error),
-            })
+            Some(dispatch(args))
         }
     }
 }
 
+pub(crate) fn interactive_terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+fn dispatch(args: Vec<OsString>) -> ExitCode {
+    let matches = match command().no_binary_name(true).try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            return ExitCode::from(code as u8);
+        }
+    };
+    let (name, args) = matches.subcommand().expect("a command is required");
+    let group = COMMAND_GROUPS
+        .iter()
+        .find(|group| group.name == name)
+        .expect("the command was registered");
+    exit((group.run)(args), matches.get_flag("json"))
+}
+
+fn exit(result: Result<Output, String>, json: bool) -> ExitCode {
+    match result.and_then(|output| output.write(json)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => failure(&error),
+    }
+}
+
 fn failure(error: &str) -> ExitCode {
-    eprintln!("{error}");
+    eprintln!("lumo: {error}");
     ExitCode::FAILURE
 }
 
@@ -198,6 +263,23 @@ fn attach_console() -> bool {
     false
 }
 
+/// Windows holds the current directory open. A detached Host must not pin the
+/// launching project's folder after the CLI exits. Run only in the new child,
+/// before Tauri or any worker threads start.
+#[cfg(windows)]
+pub fn detach_host_directory() -> io::Result<()> {
+    use std::env;
+    // Resolve against the caller's directory before leaving it. The data
+    // directory need not exist yet, so canonicalize would be inappropriate.
+    if let Some(root) = env::var_os("LUMO_HOST_DATA_ROOT") {
+        if Path::new(&root).is_relative() {
+            env::set_var("LUMO_HOST_DATA_ROOT", std::path::absolute(root)?);
+        }
+    }
+    let executable = env::current_exe()?;
+    env::set_current_dir(executable.parent().ok_or(io::ErrorKind::NotFound)?)
+}
+
 pub(crate) fn terminal_path(path: String) -> String {
     let Ok(executable) = std::env::current_exe() else {
         return path;
@@ -205,16 +287,59 @@ pub(crate) fn terminal_path(path: String) -> String {
     let Some(directory) = executable.parent() else {
         return path;
     };
+    #[cfg(windows)]
+    let console = directory.join("cli");
+    #[cfg(windows)]
+    let directory = if console.join("lumo.exe").is_file() {
+        console.as_path()
+    } else {
+        directory
+    };
     std::env::join_paths(std::iter::once(directory.to_owned()).chain(std::env::split_paths(&path)))
         .ok()
         .and_then(|combined| combined.into_string().ok())
         .unwrap_or(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_host_releases_project_and_preserves_relative_profile() {
+        use std::{env, fs};
+        const CHILD: &str = "LUMO_TEST_DETACHED_HOST_CWD";
+        if env::var_os(CHILD).is_some() {
+            let project = env::current_dir().unwrap();
+            assert_eq!(project.file_name().unwrap(), "项目 A");
+            let expected = project.parent().unwrap().join("用户 数据");
+            assert!(!expected.exists());
+            detach_host_directory().unwrap();
+            assert_eq!(env::var_os("LUMO_HOST_DATA_ROOT").unwrap(), expected);
+            fs::rename(&project, project.with_file_name("项目 B")).unwrap();
+            return;
+        }
+
+        // Changing cwd in the test runner would race other tests.
+        let root = env::temp_dir().join(format!("lumo-detach-{}", uuid::Uuid::new_v4()));
+        let project = root.join("项目 A");
+        fs::create_dir_all(&project).unwrap();
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::detached_host_releases_project_and_preserves_relative_profile",
+            ])
+            .current_dir(&project)
+            .env(CHILD, "1")
+            .env("LUMO_HOST_DATA_ROOT", r"..\用户 数据")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.join("项目 B").is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn help_and_aliases_follow_the_command_registry() {
@@ -256,7 +381,11 @@ mod tests {
     #[test]
     fn desktop_and_stdio_keep_their_existing_launch_paths() {
         assert!(matches!(launch(&[], || false), Launch::Desktop));
-        assert!(matches!(launch(&[], || true), Launch::Command));
+        assert!(matches!(launch(&[], || true), Launch::Interactive));
+        assert!(matches!(
+            launch(&["--cli".into()], || false),
+            Launch::Interactive
+        ));
         let terminal = || panic!("explicit arguments select the launch mode");
         assert!(matches!(
             launch(&["--background".into()], terminal),

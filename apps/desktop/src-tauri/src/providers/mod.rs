@@ -20,6 +20,7 @@ mod approval;
 mod claude;
 pub(super) use claude::ClaudeStream;
 mod codex;
+pub(super) mod codex_files;
 mod codex_fork;
 mod codex_head;
 pub(super) mod opencode_models;
@@ -159,6 +160,7 @@ pub(super) fn adapter(protocol: &str) -> Result<&'static dyn ProviderAdapter, St
         "codex" => Ok(&codex::Codex),
         "claude" => Ok(&claude::Claude),
         "a2a" => Ok(&a2a::A2a),
+        #[cfg(feature = "desktop")]
         super::skydive_direct::ID => Ok(&super::skydive_direct::Adapter),
         "acp" => Ok(&acp::Acp),
         "zcode" => Ok(&zcode::Zcode),
