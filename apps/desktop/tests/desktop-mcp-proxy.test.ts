@@ -6,7 +6,13 @@ afterEach(async () => {
   for (const lease of leases.splice(0)) await lease.close();
 });
 
-async function fixture(authorize = vi.fn(async () => {})) {
+type Authorize = (
+  server: string,
+  tool: unknown,
+  input: unknown,
+  signal: AbortSignal,
+) => Promise<void>;
+async function fixture(authorize = vi.fn<Authorize>(async () => {})) {
   const clients: any[] = [];
   const connectClient = vi.fn(async (_root, server, cwd) => {
     const client = {
@@ -105,4 +111,23 @@ it("closes endpoints and upstream clients and rolls back partially opened server
     mcpServer: "broken",
   });
   expect(close).toHaveBeenCalledTimes(1);
+});
+
+it("closing a connection cancels pending approval without executing the tool", async () => {
+  const authorize = vi.fn(
+    async (_server: string, _tool: unknown, _input: unknown, signal: AbortSignal) =>
+      new Promise<void>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+      }),
+  );
+  const f = await fixture(authorize);
+  const pending = expect(f.rpc(0, "tools/call", { name: "read_nonce" })).rejects.toThrow();
+  await vi.waitFor(() => expect(authorize).toHaveBeenCalledOnce());
+  const signal = authorize.mock.calls[0][3];
+  await f.lease.close();
+  await pending;
+  expect(signal.aborted).toBe(true);
+  expect(f.clients[0].client.callTool).not.toHaveBeenCalled();
+  for (const { client } of f.clients) expect(client.close).toHaveBeenCalledTimes(1);
+  await expect(fetch(f.servers[0].url)).rejects.toThrow();
 });
