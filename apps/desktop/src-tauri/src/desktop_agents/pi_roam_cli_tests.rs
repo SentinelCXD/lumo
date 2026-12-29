@@ -38,6 +38,16 @@ fn explicit_roam_entry_names_follow_platform_case_rules_and_preserve_custom_acp(
 fn windows_installer_pairs_the_selected_build_with_its_private_node() {
     let tmp = crate::data_paths::scratch(&format!("roam-win-{}", uuid::Uuid::new_v4())).unwrap();
     let install = tmp.path().join("中文 Pi/install");
+    check_selected_build(&install);
+    // Put a short launcher and the deepest service files on opposite sides
+    // of the Windows long-path boundary in an ordinary temporary directory.
+    let len = install.to_string_lossy().encode_utf16().count();
+    let long = install.join("x".repeat(192usize.saturating_sub(len).max(1)));
+    check_selected_build(&long);
+}
+
+#[cfg(windows)]
+fn check_selected_build(install: &Path) {
     let bin = install.join("bin");
     let launcher = bin.join("pi-roam.cmd");
     std::fs::create_dir_all(&bin).unwrap();
@@ -97,6 +107,36 @@ fn windows_installer_pairs_the_selected_build_with_its_private_node() {
     ))
     .unwrap();
     assert!(runtime_for(&command, path).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_local_npm_shim_uses_only_its_own_pi_roam_package() {
+    let tmp = crate::data_paths::scratch(&format!("roam-bin-{}", uuid::Uuid::new_v4())).unwrap();
+    let project = tmp.path().join("本地 Pi Roam");
+    let modules = project.join("node_modules");
+    let bin = modules.join(".bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("PI-ROAM.CMD"), "npm shim").unwrap();
+    let command = crate::resolve_command("pi-roam", bin.to_str().unwrap()).unwrap();
+    let package = modules.join("@earendil-works/pi-roam");
+    let make_package = |root: &Path| {
+        std::fs::create_dir_all(root.join("dist/src/api/v1")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"@earendil-works/pi-roam","bin":{"pi-roam":"dist/pi-roam.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("dist/pi-roam.js"), "cli").unwrap();
+        std::fs::write(root.join("dist/src/api/v1/index.js"), "api").unwrap();
+    };
+    // A checkout of Pi Roam itself must not mask a missing local dependency.
+    make_package(&project);
+    assert!(package_for(&command).is_none());
+    make_package(&package);
+    assert_eq!(package_for(&command), Some(dunce::canonicalize(&package).unwrap()));
+    std::fs::remove_file(package.join("dist/src/api/v1/index.js")).unwrap();
+    assert!(package_for(&command).is_none());
 }
 
 #[test]
