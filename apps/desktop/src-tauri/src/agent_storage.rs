@@ -739,6 +739,19 @@ mod settings_refresh_tests {
         assert_ne!(before, connection_stamp(&agent, &None, root.path()).unwrap());
     }
     #[test]
+    fn native_session_directory_writes_do_not_change_connection_identity() {
+        let root = crate::data_paths::scratch(&format!("session-stamp-{}", uuid::Uuid::new_v4())).unwrap();
+        let sessions = root.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let agent = serde_json::from_value(serde_json::json!({
+            "id":"pi-roam", "name":"Pi Roam", "protocol":"acp", "command":"node",
+            "args":["bridge",sessions]
+        })).unwrap();
+        let before = connection_stamp(&agent, &None, root.path()).unwrap();
+        fs::write(sessions.join("transcript"), "a completed turn").unwrap();
+        assert_eq!(before, connection_stamp(&agent, &None, root.path()).unwrap());
+    }
+    #[test]
     fn acp_cursor_configuration_and_external_login_changes_invalidate_connection_identity() {
         let root=std::env::temp_dir().join(format!("lumo-cursor-stamp-{}",uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();

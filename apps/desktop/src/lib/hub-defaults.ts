@@ -106,6 +106,7 @@ export const AGENTS: Agent[] = [
       ["dsh", "DeepSeek Harness", "dsh", ["--profile", "acp"], "acp"],
       ["zcode", "ZCode", "zcode", ["app-server"], "zcode"],
       ["openclaude", "OpenClaude", "openclaude", [], "claude"],
+      ["pi-roam", "Pi Roam", "pi-roam", [], "acp"],
       ["pi", "Pi (ACP)", "pi-acp", [], "acp"],
       ["omp", "oh-my-pi", "omp", ["acp"], "acp"],
       ["hermes", "Hermes Agent", "hermes", ["acp"], "acp"],
@@ -124,13 +125,15 @@ export const AGENTS: Agent[] = [
     description:
       id === "kimi"
         ? "Kimi 聊天版 · 不支持自定义 MCP，请使用 Kimi Code"
-        : id === "kimi-code"
-          ? "Kimi Code · MCP 与 Skill"
-          : protocol === "zcode"
-            ? "ZCode Protocol v1"
-            : protocol === "claude"
-              ? "Claude stream-json"
-              : "Agent Client Protocol",
+        : id === "pi-roam"
+          ? "官方 Pi Roam · 沿用桌面版账号与模型"
+          : id === "kimi-code"
+            ? "Kimi Code · MCP 与 Skill"
+            : protocol === "zcode"
+              ? "ZCode Protocol v1"
+              : protocol === "claude"
+                ? "Claude stream-json"
+                : "Agent Client Protocol",
   })),
 ];
 export const initial: Snapshot = {
