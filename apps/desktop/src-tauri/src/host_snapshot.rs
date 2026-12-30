@@ -7,7 +7,11 @@ use std::path::Path;
 
 const KEEP_EVENTS: u64 = 20_000;
 pub fn valid_workspace(snapshot: &Value) -> Result<(), String> {
-    if snapshot["version"] != 1
+    valid_workspace_version(snapshot, 1)
+}
+
+fn valid_workspace_version(snapshot: &Value, version: u64) -> Result<(), String> {
+    if snapshot["version"] != version
         || [
             "sessions",
             "workspaces",
@@ -48,7 +52,7 @@ fn read_profiled(file: &Path, pages: Option<&mut crate::workspace_history::Start
             let mut snapshot:Value=serde_json::from_slice(&raw).map_err(|_| ReadFailure::Damaged("本地会话快照无法读取，原数据已保留".into()))?;
             phase("startup_json_parse",started);
             let started=std::time::Instant::now();
-            let generation = crate::workspace_history::load_index(file, &mut snapshot,pages).map_err(|error| {
+            let generation = crate::workspace_history::load_index(file, &raw, &mut snapshot,pages).map_err(|error| {
                 if crate::workspace_history::damaged(&error) { ReadFailure::Damaged(error) }
                 else { ReadFailure::Unavailable(error) }
             })?;
@@ -82,6 +86,47 @@ pub fn load_compact(file: &Path, store: &HostStore) -> Result<Value,String> {
     load_profiled(file,store,None,|_,_|{}).map(|(snapshot,_)| snapshot)
 }
 
+/// Read-only under the save lock. Message bodies may still be page references.
+pub(crate) fn load_headers(file: &Path, store: &HostStore) -> Result<Value, String> {
+    let Some(index) = crate::workspace_history::verified_index(file)
+        .and_then(|index| rebase_index(store, index).ok())
+    else {
+        return load_compact(file, store);
+    };
+    crate::host_role_policy::publish(store, &index)?;
+    Ok(index)
+}
+
+pub(crate) fn rebase_index(store: &HostStore, mut index: Value) -> Result<Value, String> {
+    // Structural deltas touch session metadata and append new messages. They
+    // can be applied to the verified index without reading any history pages.
+    index["version"] = json!(1);
+    let (mut index, _) = crate::host_sessions::rebase_owned(store, index)?;
+    index["version"] = json!(2);
+    Ok(index)
+}
+
+#[cfg(test)]
+pub(crate) fn current_index(file: &Path, store: &HostStore) -> Option<Value> {
+    let index = crate::workspace_history::verified_index(file)?;
+    valid_workspace_version(&index, 2).ok()?;
+    store.validate_projection(&index).ok()?;
+    Some(index)
+}
+
+/// Admission and memory recall need the target conversation and shared settings.
+pub(crate) fn load_for_run(file: &Path, store: &HostStore, id: &str) -> Result<Value, String> {
+    let mut snapshot = load_headers(file, store)?;
+    if let Some(sessions) = snapshot.get_mut("sessions").and_then(Value::as_array_mut) {
+        sessions.retain(|session| session["id"] == id);
+    }
+    if snapshot["version"] == 2 {
+        crate::workspace_history::hydrate(file, &mut snapshot, None)?;
+        crate::transcript_payload::compact(file.parent().ok_or("会话目录不存在")?, &mut snapshot)?;
+    }
+    Ok(snapshot)
+}
+
 /// Authorize built-in computer calls from the latest validated workspace metadata.
 /// A new/changed file or pending host revision requires the regular snapshot read.
 #[cfg(unix)]
@@ -113,20 +158,23 @@ fn tool_permissions_at(
     same_generation(file, stamp).then_some(permissions)
 }
 
-pub fn load_profiled(file: &Path, store: &HostStore, pages: Option<&mut crate::workspace_history::StartupPages>, phase: impl Fn(&str,std::time::Instant)) -> Result<(Value,Option<String>),String> {
+pub fn load_profiled(file: &Path, store: &HostStore, mut pages: Option<&mut crate::workspace_history::StartupPages>, phase: impl Fn(&str,std::time::Instant)) -> Result<(Value,Option<String>),String> {
     let root = file.parent().ok_or("会话目录不存在")?;
-    let current = read_profiled(file,pages,&phase);
+    let current = read_profiled(file,pages.as_deref_mut(),&phase);
     let started=std::time::Instant::now();
     let failure = match current {
         Ok(Some((snapshot,generation))) => match crate::host_sessions::rebase_owned(store, snapshot) {
             Ok((mut projected, changed)) => {
                 phase("startup_projection",started);
                 let compacted = crate::transcript_payload::compact(root, &mut projected)?;
-                if changed {
-                    crate::workspace_history::save(file, &projected)?;
-                }
+                let generation = if changed || compacted {
+                    // The returned history base must describe the projected bytes.
+                    // Previously collected pages refer to the old index.
+                    if let Some(pages) = pages.as_deref_mut() { *pages = Default::default(); }
+                    crate::workspace_history::save_with_generation(file, &projected)?
+                } else { generation };
                 crate::host_role_policy::publish(store,&projected)?;
-                return Ok((projected, generation.filter(|_| !changed && !compacted)));
+                return Ok((projected, generation));
             }
             Err(error) => error.clone(),
         },
@@ -164,14 +212,15 @@ pub fn load_profiled(file: &Path, store: &HostStore, pages: Option<&mut crate::w
     } else {
         None
     };
-    crate::workspace_history::save(file, &snapshot)?;
+    if let Some(pages) = pages.as_deref_mut() { *pages = Default::default(); }
+    let generation = crate::workspace_history::save_with_generation(file, &snapshot)?;
     snapshot["recoveryNotice"] = json!(if backup.is_some() {
         "已从宿主快照恢复会话，原数据已另存为恢复备份；任务不会重复执行。"
     } else {
         "已从宿主快照恢复会话；任务不会重复执行。"
     });
     crate::host_role_policy::publish(store,&snapshot)?;
-    Ok((snapshot,None))
+    Ok((snapshot,generation))
 }
 pub(crate) struct PreparedSnapshot {
     staged: crate::workspace_history::Prepared,

@@ -1,22 +1,56 @@
 // Exercise the production Host RPCs through an actual relay and separate databases.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { createApp } from "../apps/server/src/app.ts";
+import { teamChatFileLimit } from "../packages/protocol/team-chat.ts";
+import { LocalRelayRouter } from "../apps/server/src/relay-router.ts";
 
 const root = await mkdtemp(join(tmpdir(), "lumo-team-edge-"));
 const binary = resolve(
   process.env.LUMO_HEADLESS_BINARY || "apps/desktop/src-tauri/target/debug/lumo",
 );
 const database = join(root, "relay.sqlite");
-const service = await createApp({ database });
+class ObservedRelay extends LocalRelayRouter {
+  packets = 0;
+  faults = new Map();
+
+  async join(room, role, ...args) {
+    const handle = await super.join(room, role, ...args);
+    return {
+      ...handle,
+      send: async (packet) => {
+        if (room.startsWith("edge:") && packet.type === "packet") this.packets++;
+        const fault = packet.type === "packet" && this.faults.get(room);
+        if (fault) {
+          if (role === "mobile") fault.requested = true;
+          else if (fault.release) fault.newHint = true;
+          else if (fault.requested) {
+            fault.release = () => handle.send(packet);
+            return;
+          }
+        }
+        return handle.send(packet);
+      },
+    };
+  }
+
+  connectedEdges() {
+    return [...this.rooms]
+      .filter(([room, slots]) => room.startsWith("edge:") && slots.desktop && slots.mobile)
+      .map(([room]) => room);
+  }
+}
+const observedRelay = new ObservedRelay();
+const service = await createApp({ database, relayRouter: observedRelay });
 const nodes = [];
 
 async function launch(name) {
@@ -82,6 +116,12 @@ const state = (node, refresh = false) => rpc(node, "collaboration.state", { refr
 const setEnabled = (node, enabled) => rpc(node, "collaboration.set_enabled", { enabled });
 const command = (node, action, input, commandId = randomUUID(), localId) =>
   rpc(node, "collaboration.command", { request: { ...input, action, commandId }, localId });
+const chat = (node, teamId, before) => rpc(node, "collaboration.chat.state", { teamId, before });
+const post = (node, teamId, text, fields = {}) =>
+  rpc(node, "collaboration.chat.send", {
+    teamId,
+    draft: { commandId: randomUUID(), text, mentions: [], ...fields },
+  });
 const context = (node, action, taskId, input = {}) =>
   rpc(node, "collaboration.context", { ...input, action, taskId });
 const taskOf = (state, id) => {
@@ -93,8 +133,48 @@ async function update(node, action, id, input = {}) {
   const task = taskOf(await state(node, true), id);
   return command(node, action, { taskId: id, revision: task.revision, ...input });
 }
+async function cachedTask(node, id, stage) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const task = (await state(node)).tasks.find((entry) => entry.id === id);
+    if (task && (stage === undefined || task.stage === stage)) return task;
+    await delay(50);
+  }
+  throw Error(`Task ${id} did not update through the relay to ${stage || "the local cache"}`);
+}
+
+async function waitForRelay(predicate, timeout = 8_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = predicate();
+    if (value) return value;
+    await delay(25);
+  }
+  throw Error("Expected notification traffic did not reach the relay");
+}
+
+async function finishPushedTask(sender, recipient, id) {
+  const offered = await cachedTask(recipient, id, "offered");
+  const accepted = await command(recipient, "accept", { taskId: id, revision: offered.revision });
+  await command(recipient, "deliver", {
+    taskId: id,
+    revision: taskOf(accepted.state, id).revision,
+    summary: "Verified the assignment in the local cache",
+    artifacts: [],
+  });
+  const delivery = await cachedTask(sender, id, "review");
+  await command(sender, "review", {
+    taskId: id,
+    revision: delivery.revision,
+    version: 1,
+    verdict: "accept",
+  });
+  await cachedTask(recipient, id, "done");
+}
 function insertNote(node, id, text) {
-  const database = new DatabaseSync(join(node.directory, "host-runtime", "host.sqlite"));
+  const database = new DatabaseSync(join(node.directory, "host-runtime", "host.sqlite"), {
+    timeout: 3_000,
+  });
   try {
     const at = Date.now();
     database
@@ -111,7 +191,386 @@ function insertNote(node, id, text) {
   }
 }
 
-try {
+async function verifyChat({ owner, worker, observer, teamId, ownerId, workerId, separateId }) {
+  await state(worker, true);
+  assert.deepEqual((await chat(worker, teamId)).messages, []);
+  await assert.rejects(post(owner, separateId, "Outside my team"), /不可访问/);
+  await assert.rejects(post(worker, teamId, " "), /有效的群消息/);
+  const chatId = randomUUID();
+  await post(worker, teamId, "Shared hello", { commandId: chatId, mentions: [ownerId] });
+  await state(worker, true);
+  await post(worker, teamId, "Shared hello", { commandId: chatId, mentions: [ownerId] });
+  await state(worker, true);
+  await state(observer, true);
+  const delivered = (await chat(owner, teamId)).messages.filter(({ id }) => id === chatId);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].author, workerId);
+  assert.deepEqual(delivered[0].mentions, [ownerId]);
+  assert.equal((await chat(owner, teamId)).unread[teamId], 1);
+  await rpc(owner, "collaboration.chat.read", { teamId, seq: delivered[0].seq });
+  assert.equal((await chat(owner, teamId)).unread[teamId], 0);
+  assert.deepEqual(
+    (await chat(observer, teamId)).messages.map(({ id }) => id),
+    [chatId],
+  );
+  assert.deepEqual((await chat(worker, separateId)).messages, []);
+  await post(owner, teamId, "Acknowledged", { replyTo: chatId });
+  await state(owner, true);
+  await state(worker, true);
+  assert.equal((await chat(worker, teamId)).messages.at(-1).replyTo, chatId);
+  assert.deepEqual((await chat(worker, teamId, delivered[0].seq)).messages, []);
+  // The sending Host persists work even while the authoritative edge is unavailable.
+  await setEnabled(owner, false);
+  const queuedId = randomUUID();
+  await post(worker, teamId, "Queued with authority disconnected", { commandId: queuedId });
+  assert.equal((await chat(worker, teamId)).pending.find(({ id }) => id === queuedId).error, null);
+  await setEnabled(owner, true);
+  await state(owner, true);
+  await state(worker, true);
+  assert.equal((await chat(owner, teamId)).messages.filter(({ id }) => id === queuedId).length, 1);
+  assert.equal(
+    (await chat(worker, teamId)).pending.some(({ id }) => id === queuedId),
+    false,
+  );
+  console.log(
+    "Verified group messages, replies, mentions, cursor isolation, read tracking, and offline send recovery over the relay.",
+  );
+  const image =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/8Gk3WQAAAABJRU5ErkJggg==";
+  const largeFile = Buffer.alloc(
+    teamChatFileLimit - Buffer.byteLength(image, "base64"),
+    0x5a,
+  ).toString("base64");
+  await assert.rejects(
+    post(worker, teamId, "", {
+      files: [
+        { name: "too-large.bin", data: Buffer.alloc(teamChatFileLimit + 1).toString("base64") },
+      ],
+    }),
+    /超过 2 MiB/,
+  );
+  const attachmentId = randomUUID();
+  await post(worker, teamId, "", {
+    commandId: attachmentId,
+    files: [
+      { name: "check.png", data: image },
+      { name: "report.txt", data: largeFile },
+    ],
+  });
+  await state(worker, true);
+  await state(observer, true);
+  const attachmentMessage = (await chat(observer, teamId)).messages.find(
+    ({ id }) => id === attachmentId,
+  );
+  assert(
+    attachmentMessage,
+    JSON.stringify({
+      authoritative: (await chat(owner, teamId)).messages.find(({ id }) => id === attachmentId),
+      pending: (await chat(worker, teamId)).pending.find(({ id }) => id === attachmentId),
+    }),
+  );
+  assert.deepEqual(
+    attachmentMessage.attachments.map(({ name, mime }) => [name, mime]),
+    [
+      ["check.png", "image/png"],
+      ["report.txt", "application/octet-stream"],
+    ],
+  );
+  const getFile = (node, teamId, messageId, file) =>
+    rpc(node, "collaboration.chat.file", { teamId, messageId, file });
+  assert.equal((await getFile(observer, teamId, attachmentId, 0)).data, image);
+  assert.equal((await getFile(observer, teamId, attachmentId, 1)).data, largeFile);
+  await assert.rejects(getFile(worker, separateId, attachmentId, 1), /不可访问/);
+  await assert.rejects(getFile(observer, teamId, attachmentId, 2), /不可访问/);
+  console.log(
+    "Verified separate binary chunks, image MIME, exact file bytes and download authorization.",
+  );
+
+  const lastRead = (await chat(worker, teamId)).messages.at(-1).seq;
+  await rpc(worker, "collaboration.chat.read", { teamId, seq: lastRead });
+  await rpc(worker, "host.shutdown");
+  await worker.exit;
+  const offlineTask = (
+    await command(owner, "create-task", {
+      teamId,
+      title: "Offline assignment",
+      instruction: "TASK_OFFLINE_TEAM",
+      assignee: workerId,
+    })
+  ).result.taskId;
+  await post(owner, teamId, "Message while worker was offline", {
+    taskRefs: [offlineTask],
+    files: [
+      {
+        name: "offline.txt",
+        data: Buffer.from("Message and attachment recovered").toString("base64"),
+      },
+    ],
+  });
+  await state(owner, true);
+  const workerConfig = join(worker.directory, "workspace.json");
+  const workspace = JSON.parse(
+    await readFile(workerConfig, "utf8").catch((error) => {
+      if (error.code === "ENOENT") return "{}";
+      throw error;
+    }),
+  );
+  const executionLog = join(worker.directory, "offline-execution.jsonl");
+  await writeFile(
+    workerConfig,
+    JSON.stringify({
+      ...workspace,
+      agents: [
+        {
+          id: "codex",
+          name: "Offline test fixture",
+          command: process.execPath,
+          protocol: "codex",
+          args: [resolve("apps/desktop/tests/fixtures/queue-peer.mjs")],
+          env: { LUMO_QA_QUEUE_LOG: executionLog },
+        },
+      ],
+    }),
+  );
+  const settingsDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"));
+  try {
+    settingsDb
+      .prepare("INSERT OR REPLACE INTO task_defaults_settings VALUES (1,1,?)")
+      .run(JSON.stringify({ revision: 1, agentId: "codex", permissionMode: "ask" }));
+    settingsDb.prepare("INSERT OR REPLACE INTO task_automation_settings VALUES (1,1,?)").run(
+      JSON.stringify({
+        revision: 1,
+        enabled: true,
+        concurrency: 1,
+        rules: "",
+        notificationChannelIds: [],
+        columns: [],
+      }),
+    );
+  } finally {
+    settingsDb.close();
+  }
+  worker = await launch("worker");
+  let reconnected;
+  let recovered;
+  for (let attempt = 0; attempt < 75; attempt++) {
+    reconnected = await state(worker);
+    recovered = (await chat(worker, teamId)).messages.at(-1);
+    if (
+      recovered?.text === "Message while worker was offline" &&
+      reconnected.tasks.some(({ id }) => id === offlineTask)
+    )
+      break;
+    await delay(200);
+  }
+  assert.equal(reconnected.enabled, true);
+  assert.equal(reconnected.memberId, workerId);
+  assert.equal(recovered?.text, "Message while worker was offline");
+  assert.equal((await chat(worker, teamId)).unread[teamId], 1);
+  assert.deepEqual(recovered.taskRefs, [offlineTask]);
+  assert.equal(
+    Buffer.from((await getFile(worker, teamId, recovered.id, 0)).data, "base64").toString(),
+    "Message and attachment recovered",
+  );
+  assert.equal(taskOf(reconnected, offlineTask).stage, "offered");
+  assert.equal(
+    reconnected.bindings.some(({ taskId }) => taskId === offlineTask),
+    false,
+  );
+  const received = await update(worker, "accept", offlineTask);
+  const execution = received.state.bindings.find(({ taskId }) => taskId === offlineTask);
+  assert(execution);
+  const executionDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"));
+  try {
+    // Enable the existing per-task scheduling policy, as the task settings UI does.
+    executionDb
+      .prepare(
+        "UPDATE task_inbox SET document=json_set(document,'$.draft.automation',json(?)) WHERE id=?",
+      )
+      .run(JSON.stringify({ enabled: true, roleMode: "direct" }), execution.localId);
+    let native;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      native = JSON.parse(
+        executionDb.prepare("SELECT document FROM task_inbox WHERE id=?").get(execution.localId)
+          .document,
+      );
+      if (native.stage === "review") break;
+      await delay(220);
+    }
+    assert.equal(native.stage, "review", JSON.stringify(native));
+    const launches = (await readFile(executionLog, "utf8")).trim().split("\n").map(JSON.parse);
+    assert.equal(
+      launches.filter(({ kind, task }) => kind === "turn" && task === "TASK_OFFLINE_TEAM").length,
+      1,
+    );
+    const events = (await rpc(worker, "event.replay", { cursor: 0, limit: 500 })).events;
+    assert(
+      events.some(
+        (event) =>
+          event.kind === "agent.text" &&
+          event.data.text === "NATIVE_QUEUE_RESULT_TASK_OFFLINE_TEAM",
+      ),
+    );
+  } finally {
+    executionDb.close();
+  }
+  await update(worker, "deliver", offlineTask, {
+    summary: "Fixture produced execution receipt",
+    artifacts: [],
+  });
+  await update(owner, "review", offlineTask, { version: 1, verdict: "accept" });
+  console.log(
+    "Verified an assignment and attachment submitted while the recipient was offline, intake after restart and a single native CLI execution after acceptance.",
+  );
+  await command(owner, "remove-member", { teamId, memberId: workerId });
+  await state(worker, true);
+  await assert.rejects(chat(worker, teamId), /不可访问/);
+  await assert.rejects(getFile(worker, teamId, recovered.id, 0), /不可访问/);
+}
+
+async function verifyReplies({ owner, worker, teamId, workerId, separateId }) {
+  const requests = [];
+  const model = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const request = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(request);
+    const input = request.messages.at(-1).content;
+    const { request: query } = JSON.parse(typeof input === "string" ? input : input[0].text);
+    const content = query.includes("OUT_OF_SCOPE")
+      ? "SKIP"
+      : "Verified only the shared task status.";
+    res.setHeader("content-type", "application/json");
+    res.end(
+      JSON.stringify({
+        choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+      }),
+    );
+  });
+  await new Promise((done) => model.listen(0, "127.0.0.1", done));
+  try {
+    const profileId = "team-reply-model";
+    const credential =
+      createHash("sha256")
+        .update("model:" + profileId)
+        .digest("hex") + ".json";
+    await Promise.all(
+      [owner, worker].map(async ({ directory }) => {
+        await mkdir(join(directory, "credentials"), { recursive: true });
+        await writeFile(
+          join(directory, "credentials", credential),
+          JSON.stringify({ value: "fixture-only" }),
+        );
+        await writeFile(
+          join(directory, "workspace.json"),
+          JSON.stringify({
+            profiles: [
+              {
+                id: profileId,
+                name: "QA",
+                protocol: "openai",
+                model: "qa",
+                baseUrl: "http://127.0.0.1:" + model.address().port + "/v1",
+              },
+            ],
+            sessions: [{ id: "private-session", name: "PRIVATE_CONVERSATION_SENTINEL" }],
+          }),
+        );
+      }),
+    );
+    const config = (node, teamId, settings) =>
+      rpc(node, "collaboration.chat.reply_settings", { teamId, settings });
+    assert.deepEqual(await config(worker, teamId), { enabled: false, profileId: "" });
+    await config(worker, teamId, { enabled: false, profileId });
+
+    const assigned = await command(owner, "create-task", {
+      teamId,
+      assignee: workerId,
+      title: "Shared onboarding",
+      instruction: "PRIVATE_TASK_DETAIL_SENTINEL",
+    });
+    const taskId = assigned.result.taskId;
+    const rootMessage = randomUUID();
+    const disabled = randomUUID();
+    await post(owner, teamId, "Shared discussion", { commandId: rootMessage, taskRefs: [taskId] });
+    await post(owner, teamId, "DISABLED_REQUEST", {
+      commandId: disabled,
+      replyTo: rootMessage,
+      mentions: [workerId],
+    });
+    await state(owner, true);
+    await state(worker, true);
+    assert.deepEqual(await config(worker, teamId, { enabled: true, profileId }), {
+      enabled: true,
+      profileId,
+    });
+    assert.deepEqual(await config(worker, separateId), { enabled: false, profileId: "" });
+    await assert.rejects(config(owner, separateId), /不可访问/);
+    const noTask = randomUUID();
+    const implicit = randomUUID();
+    const explicit = randomUUID();
+    await post(owner, teamId, "NO_TASK_REQUEST", { commandId: noTask, mentions: [workerId] });
+    await post(owner, teamId, "What is the assignment status?", {
+      commandId: implicit,
+      mentions: [workerId],
+      messageRefs: [rootMessage],
+    });
+    await post(owner, teamId, "OUT_OF_SCOPE request for outside files", {
+      commandId: explicit,
+      agentTarget: workerId,
+      taskRefs: [taskId],
+    });
+    await config(owner, teamId, { enabled: false, profileId });
+    const lumo = randomUUID();
+    await post(owner, teamId, "Summarize this thread", {
+      commandId: lumo,
+      agentTarget: "lumo",
+      replyTo: rootMessage,
+    });
+    await state(owner, true);
+    let replies;
+    for (let attempt = 0; attempt < 210; attempt++) {
+      replies = (await chat(owner, teamId)).messages.filter(({ agent }) => agent);
+      if (requests.length >= 3 && replies.length >= 2) break;
+      await delay(200);
+    }
+    assert.deepEqual(
+      replies.map(({ agent, replyTo }) => [agent, replyTo]).sort(),
+      [
+        ["lumo", lumo],
+        ["member", implicit],
+      ],
+      JSON.stringify(requests.map(({ messages }) => messages.at(-1))),
+    );
+    assert.equal(replies.find(({ agent }) => agent === "member").author, workerId);
+    const memberRequests = requests.filter((request) =>
+      JSON.stringify(request.messages[0]).includes("public team-chat"),
+    );
+    assert.equal(memberRequests.length, 2);
+    const memberData = JSON.stringify(memberRequests);
+    assert.match(memberData, /Shared onboarding/);
+    assert.match(memberData, /Shared discussion/);
+    assert.doesNotMatch(memberData, /PRIVATE_|DISABLED_REQUEST|NO_TASK_REQUEST/);
+    assert(requests.every(({ tools, tool_choice }) => !tools?.length && !tool_choice));
+    await state(worker, true);
+    const replica = (await chat(worker, teamId)).messages;
+    assert.equal(replica.find(({ id }) => id === implicit).messageRefs[0], rootMessage);
+    assert.equal(
+      replica.filter(({ replyTo, agent }) => replyTo === implicit && agent === "member").length,
+      1,
+    );
+    assert.equal(replica.find(({ replyTo }) => replyTo === lumo).agent, "lumo");
+    await config(worker, teamId, { enabled: false, profileId });
+    assert.equal((await config(worker, teamId)).enabled, false);
+    console.log(
+      "Verified member opt-in, scoped model input, tag and source sync, refusal, and local Lumo summary.",
+    );
+  } finally {
+    await new Promise((done) => model.close(done));
+  }
+}
+
+async function verifyTeamCollaboration(mode) {
   await service.listen({
     port: Number(process.env.LUMO_TEAM_RELAY_TEST_PORT ?? 4545),
     host: "127.0.0.1",
@@ -139,10 +598,15 @@ try {
   });
   const teamId = created.result.teamId;
   const ownerId = created.state.memberId;
+  if (mode === "chat") {
+    await post(owner, teamId, "Before membership");
+    await state(owner, true);
+  }
   const workerInvite = await command(owner, "invite", { teamId });
   const workerId = (
     await command(worker, "join", { code: workerInvite.inviteCode, memberName: "Worker" })
   ).state.memberId;
+  const workerChannel = await waitForRelay(() => observedRelay.connectedEdges()[0]);
   await assert.rejects(
     command(observer, "join", { code: workerInvite.inviteCode, memberName: "Observer" }),
     /邀请已被使用/,
@@ -151,6 +615,104 @@ try {
   const observerId = (
     await command(observer, "join", { code: observerInvite.inviteCode, memberName: "Observer" })
   ).state.memberId;
+
+  // Read only the receiving Host's cache throughout. No explicit refresh is
+  // allowed to satisfy an assignment, delivery or review notification.
+  const pushTask = (sender, assignee, title) =>
+    command(sender, "create-task", {
+      teamId,
+      title,
+      instruction: "Verify event-driven assignment",
+      assignee,
+    }).then(({ result }) => result.taskId);
+  const pushStarted = Date.now();
+  const ownerPush = await pushTask(owner, workerId, "Owner relay notification");
+  await cachedTask(worker, ownerPush, "offered");
+  const ownerPushMs = Date.now() - pushStarted;
+  assert.equal((await cachedTask(observer, ownerPush)).summaryOnly, true);
+  await finishPushedTask(owner, worker, ownerPush);
+  const memberPush = await pushTask(worker, observerId, "Member relay notification");
+  assert.equal((await cachedTask(owner, memberPush)).summaryOnly, true);
+  await finishPushedTask(worker, observer, memberPush);
+
+  // The former polling interval was 12 seconds. Count opaque relay packets,
+  // including requests that receive an unchanged response and write nothing.
+  await delay(350);
+  const packetsBeforeIdle = observedRelay.packets;
+  const channels = observedRelay.connectedEdges();
+  assert.equal(channels.length, 2, "Expected one standing notification connection per member");
+  const subscribersBeforeIdle = channels.map((room) => observedRelay.rooms.get(room)?.mobile);
+  await delay(13_000);
+  assert.equal(observedRelay.packets, packetsBeforeIdle, "Idle teams must not check for updates");
+  for (const [index, room] of channels.entries()) {
+    assert.equal(
+      observedRelay.rooms.get(room)?.mobile,
+      subscribersBeforeIdle[index],
+      "Idle teams must reuse the standing relay connection",
+    );
+  }
+
+  // Delay an already-computed reply, then forward a newer invalidation first.
+  // The receiver must apply the reply and immediately read the newer state.
+  const overlap = {};
+  observedRelay.faults.set(workerChannel, overlap);
+  const subscriberBeforeOverlap = observedRelay.rooms.get(workerChannel)?.mobile;
+  const firstVersion = await pushTask(owner, workerId, "Notification with a delayed reply");
+  await waitForRelay(() => overlap.release);
+  const newerVersion = await pushTask(owner, workerId, "Notification ahead of the delayed reply");
+  await waitForRelay(() => overlap.newHint);
+  observedRelay.faults.delete(workerChannel);
+  await overlap.release();
+  await cachedTask(worker, firstVersion, "offered");
+  await cachedTask(worker, newerVersion, "offered");
+  assert.equal(
+    observedRelay.rooms.get(workerChannel)?.mobile,
+    subscriberBeforeOverlap,
+    "Overlapping hints reuse the socket",
+  );
+  await finishPushedTask(owner, worker, firstVersion);
+  await finishPushedTask(owner, worker, newerVersion);
+
+  // Lose the reply after the notification was received. The subscriber's own
+  // read deadline must recover even when the relay socket remains open.
+  const previousSubscriber = observedRelay.rooms.get(workerChannel)?.mobile;
+  assert.ok(previousSubscriber);
+  const missingReply = {};
+  observedRelay.faults.set(workerChannel, missingReply);
+  const interrupted = await pushTask(owner, workerId, "Notification whose reply is lost");
+  await waitForRelay(() => missingReply.release);
+  observedRelay.faults.delete(workerChannel);
+  assert.equal(
+    (await state(worker)).tasks.some(({ id }) => id === interrupted),
+    false,
+  );
+  // Six seconds for the lost response plus the staggered reconnect delay.
+  await waitForRelay(() => {
+    const subscriber = observedRelay.rooms.get(workerChannel)?.mobile;
+    return subscriber && subscriber !== previousSubscriber;
+  }, 13_000);
+  await cachedTask(worker, interrupted, "offered");
+  await finishPushedTask(owner, worker, interrupted);
+
+  await Promise.all(channels.map((room) => observedRelay.revoke(room)));
+  const missedPush = await pushTask(
+    owner,
+    workerId,
+    "Assignment while notification channel is down",
+  );
+  assert.equal(
+    observedRelay.connectedEdges().length,
+    0,
+    "The update must land before reconnection",
+  );
+  assert.equal(
+    (await state(worker)).tasks.some((task) => task.id === missedPush),
+    false,
+  );
+  await finishPushedTask(owner, worker, missedPush);
+  console.log(
+    `Verified relay-driven assignment (${ownerPushMs} ms), zero state packets while idle, overlapping hints, lost-response recovery, and reconnection catch-up.`,
+  );
 
   // A second team has a separate authority. The same member keeps one profile.
   const separate = await command(observer, "create-team", {
@@ -163,6 +725,15 @@ try {
     code: secondInvite.inviteCode,
     memberName: "Other display name",
   });
+  if (mode === "chat") {
+    await verifyChat({ owner, worker, observer, teamId, ownerId, workerId, separateId });
+    return;
+  }
+  if (mode === "replies") {
+    await verifyReplies({ owner, worker, teamId, workerId, separateId });
+    return;
+  }
+
   await assert.rejects(command(owner, "invite", { teamId: separateId }), /团队不存在|不可访问/);
   await assert.rejects(
     command(worker, "classification", { teamId, kind: "groups", name: "Admin only" }),
@@ -187,7 +758,9 @@ try {
     assert.equal(member.name, "Worker across teams");
     assert.equal(member.role, "member");
   }
-  const replicaDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"));
+  const replicaDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"), {
+    timeout: 3_000,
+  });
   try {
     replicaDb.exec(`
       CREATE TABLE qa_team_replica_writes(team_id TEXT NOT NULL);
@@ -329,6 +902,7 @@ try {
   assert.deepEqual(paused.tasks, []);
   assert.equal(paused.bindings.find((binding) => binding.taskId === childId).localId, localId);
   await assert.rejects(context(worker, "sources", childId), /团队协作已关闭/);
+  await assert.rejects(chat(worker, teamId), /团队协作已关闭/);
   await assert.rejects(command(worker, "deliver", { taskId: childId }), /团队协作已关闭/);
   await rpc(worker, "host.shutdown");
   await worker.exit;
@@ -342,7 +916,9 @@ try {
 
   // Seed existing personal records in the isolated Host. The handoff uses the
   // public command, and the receiving Host materializes its own execution.
-  const existingDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"));
+  const existingDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"), {
+    timeout: 3_000,
+  });
   try {
     const template = JSON.parse(
       existingDb.prepare("SELECT document FROM task_inbox WHERE id=?").get(localId).document,
@@ -462,7 +1038,9 @@ try {
   await assert.rejects(context(owner, "read", childId, { contextId: grant.id }), /不可达|断开/);
   await setEnabled(worker, true);
   await state(worker, true);
-  const sourceDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"));
+  const sourceDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"), {
+    timeout: 3_000,
+  });
   try {
     sourceDb
       .prepare(
@@ -495,6 +1073,20 @@ try {
     false,
   );
   assert(suspended.teams.some(({ id }) => id === separateId));
+  await assert.rejects(chat(worker, teamId), /不可访问/);
+  await assert.rejects(post(worker, teamId, "Revoked sender"), /不可访问/);
+  const suspendedDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    assert.equal(
+      suspendedDb.prepare("SELECT count(*) AS n FROM team_chat_messages WHERE team=?").get(teamId)
+        .n,
+      0,
+    );
+  } finally {
+    suspendedDb.close();
+  }
   await assert.rejects(
     command(worker, "create-task", {
       teamId,
@@ -574,6 +1166,178 @@ try {
   } finally {
     local.close();
   }
+
+  {
+    const delivered = await command(owner, "create-task", {
+      ...fields,
+      title: "Approve the generated report",
+      assignee: workerId,
+    });
+    const deliveryTask = delivered.result.taskId;
+    const taken = await update(worker, "accept", deliveryTask);
+    const executionId = taken.state.bindings.find(
+      (binding) => binding.taskId === deliveryTask,
+    ).localId;
+    const sessionId = "report-execution";
+    const runId = "report-attempt";
+    const workspace = join(worker.directory, "report-workspace");
+    const runOutput = join(workspace, ".lumo", "sessions", sessionId, "artifacts", runId);
+    await mkdir(runOutput, { recursive: true });
+    const report = Buffer.from("Reviewed actual result.\n".repeat(10_000));
+    await writeFile(join(runOutput, "report.md"), report);
+    await writeFile(join(runOutput, "exclude.md"), "Unchecked intermediary");
+    await writeFile(join(workspace, "unrelated.md"), "Unrelated project file");
+    const stateFile = join(worker.directory, "workspace.json");
+    const stored = await readFile(stateFile, "utf8").then(JSON.parse, () => ({
+      version: 1,
+      agents: [],
+      profiles: [],
+      workspaces: [],
+      sessions: [],
+    }));
+    stored.sessions.push({
+      id: sessionId,
+      name: "Report execution",
+      agentId: "codex",
+      profileId: "",
+      workspaceId: "",
+      mode: "single",
+      status: "completed",
+      created: Date.now(),
+      directory: workspace,
+      messages: [
+        {
+          id: "previous",
+          role: "assistant",
+          runId: "old-attempt",
+          time: 1,
+          status: "completed",
+          blocks: [{ id: "old-body", type: "text", text: "Previous attempt output" }],
+        },
+        {
+          id: "reply",
+          role: "assistant",
+          runId,
+          time: Date.now(),
+          status: "completed",
+          blocks: [
+            { id: "hidden", type: "thought", text: "Private deliberation" },
+            { id: "summary", type: "text", text: "Completed the report and verified the checks." },
+          ],
+        },
+      ],
+    });
+    await writeFile(stateFile, JSON.stringify(stored));
+    const deliveryDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"), {
+      timeout: 3_000,
+    });
+    try {
+      const item = JSON.parse(
+        deliveryDb.prepare("SELECT document FROM task_inbox WHERE id=?").get(executionId).document,
+      );
+      item.state = "started";
+      item.sessionId = sessionId;
+      item.runId = runId;
+      item.management.workspace = {
+        path: workspace,
+        source: "",
+        kind: "isolated",
+        status: "ready",
+        outputRoot: runOutput,
+      };
+      deliveryDb
+        .prepare("UPDATE task_inbox SET state='started',document=? WHERE id=?")
+        .run(JSON.stringify(item), executionId);
+      deliveryDb
+        .prepare(
+          "INSERT INTO host_commands(command_id,session_id,kind,fingerprint,status,created_at,updated_at) VALUES(?,?,'agent.run','fixture','completed',?,?)",
+        )
+        .run(runId, sessionId, Date.now(), Date.now());
+    } finally {
+      deliveryDb.close();
+    }
+
+    const draft = await rpc(worker, "collaboration.delivery", {
+      taskId: deliveryTask,
+      action: "draft",
+    });
+    assert.equal(draft.summary, "Completed the report and verified the checks.");
+    assert.deepEqual(draft.artifacts.map((file) => file.name).sort(), ["exclude.md", "report.md"]);
+    await assert.rejects(
+      rpc(observer, "collaboration.delivery", { taskId: deliveryTask, action: "draft" }),
+      /无法访问/,
+    );
+    const selectedFile = draft.artifacts.find((file) => file.name === "report.md");
+    const sample = await rpc(worker, "collaboration.delivery", {
+      taskId: deliveryTask,
+      action: "preview",
+      artifact: selectedFile.id,
+      offset: 0,
+    });
+    assert.deepEqual(Buffer.from(sample.data, "base64"), report.subarray(0, sample.nextOffset));
+    assert.equal(taskOf(await state(owner, true), deliveryTask).deliveries.length, 0);
+
+    const idempotencyKey = randomUUID();
+    const request = {
+      taskId: deliveryTask,
+      revision: taskOf(await state(worker, true), deliveryTask).revision,
+      summary: draft.summary,
+      artifactIds: [selectedFile.id],
+    };
+    const receipt = await command(worker, "deliver", request, idempotencyKey);
+    const refs = taskOf(receipt.state, deliveryTask).deliveries[0].artifacts;
+    assert.equal(refs.length, 1);
+    assert.match(refs[0], /\/report\.md$/);
+    await rm(join(runOutput, "report.md"));
+    const retry = await command(worker, "deliver", request, idempotencyKey);
+    assert.equal(taskOf(retry.state, deliveryTask).deliveries.length, 1);
+    let offset = 0;
+    const parts = [];
+    do {
+      const page = await rpc(owner, "collaboration.delivery", {
+        taskId: deliveryTask,
+        action: "read",
+        artifact: refs[0],
+        offset,
+      });
+      assert.equal(page.name, "report.md");
+      parts.push(Buffer.from(page.data, "base64"));
+      offset = page.nextOffset;
+    } while (offset !== null);
+    assert.deepEqual(Buffer.concat(parts), report);
+    const summaryOnly = taskOf(await state(observer, true), deliveryTask);
+    assert.equal(summaryOnly.summaryOnly, true);
+    assert.deepEqual(summaryOnly.deliveries, []);
+    await assert.rejects(
+      rpc(observer, "collaboration.delivery", {
+        taskId: deliveryTask,
+        action: "read",
+        artifact: refs[0],
+        offset: 0,
+      }),
+      /无法访问/,
+    );
+    await update(owner, "review", deliveryTask, { version: 1, verdict: "accept" });
+
+    const textTask = (
+      await command(owner, "create-task", {
+        ...fields,
+        title: "Deliver a text conclusion",
+        assignee: workerId,
+      })
+    ).result.taskId;
+    await update(worker, "accept", textTask);
+    const textDelivery = await update(worker, "deliver", textTask, {
+      summary: "Verified the behavior. No file was required.",
+      artifactIds: [],
+    });
+    assert.deepEqual(taskOf(textDelivery.state, textTask).deliveries[0].artifacts, []);
+    await update(owner, "review", textTask, { version: 1, verdict: "accept" });
+    console.log(
+      "Verified drafts from the current run, optional files, confirmed private download, retry and text-only delivery.",
+    );
+  }
+
   const manualRecovery = await command(owner, "create-task", {
     ...fields,
     title: "Deliver after local execution stopped",
@@ -584,7 +1348,9 @@ try {
   const recoveryLocalId = recovery.state.bindings.find(
     (binding) => binding.taskId === recoveryId,
   ).localId;
-  const recoveryDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"));
+  const recoveryDb = new DatabaseSync(join(worker.directory, "host-runtime", "host.sqlite"), {
+    timeout: 3_000,
+  });
   try {
     recoveryDb
       .prepare(
@@ -692,6 +1458,16 @@ try {
   console.log(
     "Verified default off, restart persistence, invitation, optional grouping and type compatibility, assignment of existing tasks before and after execution, active execution protection, task receipt replay, split, reassign, discussion, versioned delivery, review, native projection, scoped context access, member removal, and relay-only storage.",
   );
+}
+
+try {
+  // Run the chat and task suites separately so their loopback Hosts use independent relay budgets.
+  const mode = process.argv.includes("--replies")
+    ? "replies"
+    : process.argv.includes("--chat")
+      ? "chat"
+      : "tasks";
+  await verifyTeamCollaboration(mode);
 } finally {
   await Promise.all(
     nodes.map(async ({ child, exit }) => {

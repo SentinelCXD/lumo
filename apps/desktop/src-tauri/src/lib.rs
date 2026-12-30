@@ -556,6 +556,7 @@ async fn save_workspace(
             let projection_started = std::time::Instant::now();
             let snapshot = projection.as_ref().unwrap_or(&snapshot);
             let projections = host_team::role_policy::publish(&host, snapshot)
+                .and_then(|_| task_inbox::execution_sessions_changed(&app, snapshot))
                 .and_then(|_| host.execution_reconcile_completed(snapshot));
             let post_commit_error = match projections {
                 Ok(events) => {
@@ -1092,8 +1093,9 @@ async fn launch_agent(
         let waiting = std::time::Instant::now();
         let save = state.save_lock.clone().lock_owned().await;
         let loading = std::time::Instant::now();
-        let (admitted, snapshot, skydive, intent) = tauri::async_runtime::spawn_blocking(move || {
-            let snapshot = host_snapshot::load_compact(&file, &host)?;
+        let (admitted, snapshot, skydive, intent, read_time) = tauri::async_runtime::spawn_blocking(move || {
+            let snapshot = host_snapshot::load_for_run(&file, &host, &request.session_id)?;
+            let read_time = loading.elapsed();
             drop(save);
             task_inbox::concierge::runtime::prepare(&host, &snapshot, &mut request)?;
             let session = snapshot["sessions"].as_array().into_iter().flatten()
@@ -1105,7 +1107,7 @@ async fn launch_agent(
             let intent = session.filter(|_| skydive).and_then(|session| {
                 engine::skydive_apps::queued_intent(&host, &request, session).ok().flatten()
             });
-            Ok::<_, String>((request, snapshot, skydive, intent))
+            Ok::<_, String>((request, snapshot, skydive, intent, read_time))
         }).await.map_err(|e| e.to_string())??;
         request = admitted;
         skydive_tools = skydive;
@@ -1113,6 +1115,8 @@ async fn launch_agent(
             let log = app.state::<diagnostics::Diagnostics>();
             log.duration("skydive_launch_wait_for_save", loading.duration_since(waiting), true);
             log.phase("skydive_launch_snapshot", loading);
+        } else if read_time >= std::time::Duration::from_secs(1) {
+            app.state::<diagnostics::Diagnostics>().duration("agent_launch_snapshot", read_time, true);
         }
         if direct_model {
             engine::skydive_direct::authorize(&request, &snapshot, skydive)?;
@@ -1516,6 +1520,7 @@ async fn set_session_permission(
     session_id: String,
     mode: types::PermissionMode,
 ) -> Result<(), String> {
+    let _update = host_sessions::PERMISSION_UPDATE.lock().await;
     let store = state.host.clone();
     let file = state.file.clone();
     let save = state.save_lock.clone();
@@ -1547,10 +1552,7 @@ async fn set_session_permission(
         .filter(|p| p.request.session_id == session_id && !*p.done.borrow())
         .cloned()
         .collect();
-    for process in processes {
-        process.set_permission(mode).await?;
-    }
-    Ok(())
+    engine::update_permissions(processes, mode).await
 }
 #[tauri::command]
 async fn respond_approval(
@@ -2860,6 +2862,8 @@ pub fn run() {
             let diagnostics = diagnostics::Diagnostics::new(destination.clone());
             diagnostics.startup();
             diagnostics.phase("startup_data_home", setup_started);
+            #[cfg(target_os = "macos")]
+            macos::observe_application_termination(diagnostics.clone());
             app.manage(diagnostics);
             app.manage(notifications::Notifications::new(destination.clone()));
             let phase_started = std::time::Instant::now();
@@ -2985,22 +2989,14 @@ pub fn run() {
                             diagnostics.outcome("checkpoint_retention_scan", started, success);
                         }
                         if let Ok(Ok(Some(candidate))) = result {
-                            let maintenance = async {
-                                let _operation = hub.checkpoint_ops.try_lock().ok()?;
-                                let _lifecycle = hub.lifecycle.try_lock().ok()?;
-                                let _save = hub.save_lock.try_lock().ok()?;
-                                let started = std::time::Instant::now();
-                                let file = hub.file.clone();
-                                let host = hub.host.clone();
-                                let result = tauri::async_runtime::spawn_blocking(move || {
-                                    candidate.maintain(&file, &host)
-                                }).await;
-                                Some((started, matches!(result, Ok(Ok(())))))
-                            }.await;
-                            if let Some((started, success)) = maintenance {
-                                if !success || started.elapsed() >= slow {
-                                    diagnostics.outcome("checkpoint_retention_maintenance", started, success);
-                                }
+                            let started = std::time::Instant::now();
+                            let app = app_handle.clone();
+                            let result = tauri::async_runtime::spawn_blocking(move || {
+                                candidate.maintain(&app.state::<Hub>())
+                            }).await;
+                            let success = matches!(result, Ok(Ok(())));
+                            if !success || started.elapsed() >= slow {
+                                diagnostics.outcome("checkpoint_retention_maintenance", started, success);
                             }
                         }
                     }
@@ -3173,10 +3169,16 @@ pub fn run() {
             host_execution::host_execution_control,
             host_execution::host_execution_guide,
             host_queue::host_queue_list,
+            team_collaboration::chat::team_chat_state,
+            team_collaboration::chat::team_chat_send,
+            team_collaboration::chat::team_chat_read,
+            team_collaboration::chat_reply::team_chat_reply_settings,
+            team_collaboration::chat::team_chat_file,
             team_collaboration::team_collaboration_state,
             team_collaboration::team_collaboration_set_enabled,
             team_collaboration::team_collaboration_command,
             team_collaboration::team_collaboration_context_access,
+            team_collaboration::team_collaboration_delivery_access,
             team_collaboration::team_collaboration_set_profile,
             task_inbox::task_inbox_list,
             task_inbox::concierge::lumo_work_list,
@@ -3405,6 +3407,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = &event {
                 let _ = focus_main(app.clone());
+            }
+            if let tauri::RunEvent::ExitRequested { code: None, .. } = &event {
+                app.state::<diagnostics::Diagnostics>()
+                    .phase("native_exit_requested", std::time::Instant::now());
             }
             if let tauri::RunEvent::Exit = event {
                 close_native_runtime(app);

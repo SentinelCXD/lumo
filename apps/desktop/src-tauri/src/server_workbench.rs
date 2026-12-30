@@ -226,7 +226,7 @@ fn snapshot_on(
         "device":device(file),
         "capabilities":["workbench_conversations_v1","message_history","attachments","session_management",
             "project_browser","composer_catalog","send_receipt","session_cache","workspace_files_v1","task_checkpoints_v1","lumo","task_inbox_v1","task_center","schedule_external_notifications_v1","task_global_automation_v1","task_default_permission_v1","message_artifacts","artifact_pages",
-            "task_defaults_v1","task_default_roles_v1","provider_instances","session_agent","session_reasoning","session_permission","session_mode"]});
+            "task_defaults_v1","task_default_roles_v1","task_board_placement_v1","provider_instances","session_agent","session_reasoning","session_permission","session_mode"]});
     if crate::server_workflows::enabled(&snapshot) {
         view["capabilities"].as_array_mut().unwrap().push(json!("server_workflows_v1"));
     }
@@ -358,12 +358,15 @@ fn new_session(file: &Path, store: &HostStore, room: &str, args: &Value) -> Resu
     Ok(json!({"id":id}))
 }
 
-fn patch_session(file: &Path, store: &HostStore, args: &Value) -> Result<(), String> {
+fn patch_session(file: &Path, store: &HostStore, args: &Value) -> Result<bool, String> {
     let id = str_arg(args, "sessionId")?;
     let snapshot = host_snapshot::load_compact(file, store)?;
     let session = lookup(&snapshot, id)?;
     let mut db = store.connection()?;
-    let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM host_commands WHERE session_id=?1 AND status IN ('running','accepted') AND kind='agent.run')",
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM host_commands WHERE session_id=?1 AND status IN ('running','accepted') AND kind='agent.run')
+        OR EXISTS(SELECT 1 FROM host_queue WHERE session_id=?1 AND status IN ('queued','running'))",
         [id], |row| row.get(0)).map_err(|error| error.to_string())?;
     let patch = if let Some(name) = args["name"].as_str() {
         let name = name.trim();
@@ -383,9 +386,7 @@ fn patch_session(file: &Path, store: &HostStore, args: &Value) -> Result<(), Str
             _ => return Err("会话操作无效".into()),
         }
     };
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| error.to_string())?;
+    let deleted = patch.is_null();
     host_sessions::commit_change(
         &tx,
         &format!("remote.session.{}", uuid::Uuid::new_v4()),
@@ -397,7 +398,15 @@ fn patch_session(file: &Path, store: &HostStore, args: &Value) -> Result<(), Str
             value: patch,
         },
     )?;
+    let tasks_changed = deleted && !crate::task_inbox::set_execution_session_missing_on(&tx, id, true)?.is_empty();
     tx.commit().map_err(|error| error.to_string())?;
+    Ok(tasks_changed)
+}
+
+pub(crate) async fn manage_session(app: &Host, args: Value) -> Result<(), String> {
+    if read(app, move |file, store| patch_session(file, store, &args)).await? {
+        crate::task_inbox::changed(app);
+    }
     Ok(())
 }
 
@@ -611,7 +620,7 @@ pub(super) async fn dispatch(
             Ok(result)
         }
         "manage_session" => {
-            read(app, move |file, store| patch_session(file, store, &args)).await?;
+            manage_session(app, args).await?;
             let selected = view.lock().await.selected.clone();
             snapshot(app, selected.as_deref(), None).await
         }

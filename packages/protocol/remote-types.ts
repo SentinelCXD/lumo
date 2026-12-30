@@ -358,10 +358,13 @@ export type Snapshot = {
   sessionIndexTotal?: number;
   taskInboxCounts?: Record<"pending" | "started" | "dismissed", number>;
   taskCenterVersion?: string;
+  teamCollaborationEnabled?: boolean;
+  teamCollaborationVersion?: number;
   scheduleCount?: number;
   providerInstances?: { id: string; agentId: string; name: string }[];
   device?: { id: string; name: string };
   capabilities?: string[];
+  teamCollaborationHasTeams?: boolean;
   roles?: { id: string; name: string; agentId: string }[];
   sessions: MobileSession[];
   agents: { id: string; name: string; customModels?: boolean }[];

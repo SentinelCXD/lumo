@@ -10,7 +10,7 @@ pub(crate) mod concierge;
 pub(crate) mod team_projection;
 mod projects;
 pub(crate) mod relocation;
-mod roles;
+pub(crate) mod roles;
 #[cfg(feature = "desktop")]
 pub(crate) mod summary;
 #[cfg(test)]
@@ -106,6 +106,8 @@ pub struct Item {
     pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub order_rebased: bool,
     #[serde(default)]
     pub clarification_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +122,8 @@ pub struct Item {
     pub execution_waiting: Option<String>,
     #[serde(default)]
     pub execution_linked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_session_missing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_pending: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -522,6 +526,7 @@ fn submit_initial_with_permission_replay(
         truncated: false,
         stage: None,
         order: Some(-(now as i64)),
+        order_rebased: false,
         clarification_required: proposal.clarification_required,
         clarification_note: proposal.clarification_note,
         recorded_stage: None,
@@ -529,6 +534,7 @@ fn submit_initial_with_permission_replay(
         reviews: vec![],
         execution_waiting: None,
         execution_linked: false,
+        execution_session_missing: false,
         control_pending: None,
         resources: vec![],
         notes_updated_at: None,
@@ -679,6 +685,9 @@ pub(crate) fn update_on(
                 automation::validate_policy(policy)?;
             }
             automation::validate_policy_references(tx, id, next.automation.as_ref())?;
+            if automation::role_policy(&item.draft) != automation::role_policy(&next) {
+                item.management.next_role = None;
+            }
             item.draft.automation = next.automation;
             item.management.error = None;
         }
@@ -747,12 +756,96 @@ pub(crate) fn set_session_permission_on(
     write_on(db, &item)?;
     Ok(true)
 }
+pub(crate) fn set_execution_session_missing_on(
+    db: &rusqlite::Connection,
+    session: &str,
+    missing: bool,
+) -> Result<Vec<String>, String> {
+    let mut update = db.prepare("UPDATE task_inbox SET
+        document=json_set(document,'$.executionSessionMissing',json(CASE WHEN ?2 THEN 'true' ELSE 'false' END))
+        WHERE state='started' AND json_extract(document,'$.sessionId')=?1
+          AND COALESCE(json_extract(document,'$.executionSessionMissing'),0)<>?2
+        RETURNING id").map_err(error)?;
+    let rows = update.query_map(params![session, missing], |row| row.get(0)).map_err(error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(error)
+}
+
+pub(crate) fn reconcile_execution_sessions(store: &HostStore, snapshot: &Value) -> Result<Vec<String>, String> {
+    let Some(sessions) = snapshot["sessions"].as_array() else { return Ok(vec![]); };
+    let existing: std::collections::HashSet<&str> = sessions.iter()
+        .filter_map(|session| session["id"].as_str()).collect();
+    let db = store.connection()?;
+    let changes = {
+        let mut query = db.prepare("SELECT json_extract(document,'$.sessionId'),
+            COALESCE(json_extract(document,'$.executionSessionMissing'),0)
+            FROM task_inbox WHERE state='started' AND json_extract(document,'$.sessionId') IS NOT NULL")
+            .map_err(error)?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?))).map_err(error)?;
+        let mut changes = std::collections::HashSet::new();
+        for row in rows {
+            let (session, was_missing) = row.map_err(error)?;
+            let missing = !existing.contains(session.as_str());
+            if missing != was_missing { changes.insert((session, missing)); }
+        }
+        changes
+    };
+    if changes.is_empty() { return Ok(vec![]); }
+    let tx = write_transaction(&db)?;
+    let mut changed = Vec::new();
+    for (session, missing) in changes {
+        changed.extend(set_execution_session_missing_on(&tx, &session, missing)?);
+    }
+    tx.commit().map_err(error)?;
+    Ok(changed)
+}
+
+pub(crate) fn execution_sessions_changed(app: &Host, snapshot: &Value) -> Result<(), String> {
+    let Some(sessions) = snapshot["sessions"].as_array() else { return Ok(()); };
+    let runtime = app.task_automation_if_ready();
+    let mut cached = runtime.as_ref().map(|runtime| runtime.execution_sessions.lock().map_err(error)).transpose()?;
+    // Most workspace commits only update messages. Reconcile tasks once per
+    // change in the authoritative conversation membership, under the save lock.
+    if cached.as_ref().and_then(|cache| cache.as_ref()).is_some_and(|known| {
+        known.len() == sessions.len() && sessions.iter().all(|session| {
+            session["id"].as_str().is_some_and(|id| known.contains(id))
+        })
+    }) {
+        return Ok(());
+    }
+    let ids = reconcile_execution_sessions(&app.store(), snapshot)?;
+    if let Some(cache) = cached.as_mut() {
+        **cache = Some(sessions.iter().filter_map(|session| session["id"].as_str().map(str::to_owned)).collect());
+    }
+    drop(cached);
+    if !ids.is_empty() {
+        scheduling_changed(app);
+        for id in ids { publish_item_changed(app, &id); }
+    }
+    Ok(())
+}
+
 pub(crate) fn changed(app: &Host) {
     scheduling_changed(app);
     #[cfg(feature = "desktop")]
     let _ = app.emit("task-inbox-changed", ());
     #[cfg(not(feature = "desktop"))]
     app.queue().changed.notify_waiters();
+}
+
+fn item_changed(app: &Host, id: &str) {
+    scheduling_changed(app);
+    publish_item_changed(app, id);
+}
+
+fn publish_item_changed(app: &Host, id: &str) {
+    #[cfg(feature = "desktop")]
+    let _ = app.emit("task-inbox-item-changed", id);
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = id;
+        app.queue().changed.notify_waiters();
+    }
 }
 pub(crate) fn tools() -> Vec<Value> {
     vec![json!({
@@ -998,11 +1091,16 @@ pub async fn task_inbox_update(
     draft: Option<Draft>,
 ) -> Result<Item, String> {
     let store = app.store();
+    let update_existing = ["edit", "ready", "policy"].contains(&action.as_str());
     let item =
         tokio::task::spawn_blocking(move || update(&store, &id, revision, &action, draft))
             .await
             .map_err(error)??;
-    changed(&app);
+    if update_existing {
+        item_changed(&app, &item.id);
+    } else {
+        changed(&app);
+    }
     Ok(item)
 }
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -1017,6 +1115,11 @@ pub async fn task_inbox_start(
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn task_inbox_action(app: Host, request: board::Action) -> Result<Item, String> {
+    if matches!(request.action.as_str(), "clarify" | "ready" | "record-review" | "mark-review" | "mark-done" | "accept" | "reorder") {
+        // The board checks ownership, revision and placement inside its write
+        // transaction. These operations can commit during execution preparation.
+        return board::task_inbox_action(app, request).await;
+    }
     crate::team_task_projection::guard_user_action(&app.store(), &request.id, &request.action)?;
     if ["archive", "unarchive", "release", "restore-workspace", "enable-auto", "pause-auto", "queue", "request-cleanup", "cancel-cleanup"].contains(&request.action.as_str()) {
         return automation::manage(&app, request).await;

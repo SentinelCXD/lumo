@@ -45,7 +45,7 @@ import { tmpdir } from "node:os";
 import { randomBytes, createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
-import { chromium, webkit } from "playwright";
+import { chromium, devices, webkit } from "playwright";
 import WebSocket from "ws";
 import { PNG } from "pngjs";
 import { pairingLink, encode64, encryptPacket, decryptPacket } from "@lumo/protocol";
@@ -61,6 +61,7 @@ const sessionSwitchOnly =
 const taskStatesOnly = process.argv.includes("--task-states-only");
 const languagesOnly = process.argv.includes("--languages-only");
 const appearanceOnly = process.argv.includes("--appearance-only");
+const mermaidOnly = process.argv.includes("--mermaid-only");
 const lumoOnly = process.argv.includes("--lumo-only");
 const messageStatusOnly = process.argv.includes("--message-status-only");
 const imagePipelineOnly = process.argv.includes("--image-pipeline-only");
@@ -180,6 +181,39 @@ globalThis.__mobileSmoke = {
 };
 const { dispatch, useHub, useTaskInbox } = await import(pathToFileURL(harnessPath));
 globalThis.__mobileSmoke.hub = useHub;
+const mermaidSource = `flowchart LR
+    A[群聊讨论] --> B[选中消息或线程]
+    B --> C[本机 Agent 整理任务]
+    C --> D[确认与指派]
+    D --> E[成员 Host 执行]
+    E --> F[群内交付成果]
+    F --> G[验收或返工]`;
+if (mermaidOnly) {
+  useHub.setState({
+    sessions: [
+      {
+        id: "mermaid-qa",
+        name: "移动端流程图验收",
+        agentId: "codex",
+        mode: "single",
+        status: "completed",
+        created: Date.now(),
+        roleIds: [],
+        messages: [
+          {
+            id: "mermaid-reply",
+            role: "assistant",
+            time: Date.now(),
+            status: "completed",
+            blocks: [
+              { id: "diagram", type: "text", text: "```mermaid\n" + mermaidSource + "\n```" },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+}
 if (sharesOnly) {
   globalThis.__mobileSmoke.shareRequest = async ({ action, id, payload }) => {
     const response = await fetch(origin + "/v1/shares" + (id ? "/" + id : ""), {
@@ -581,6 +615,7 @@ verification: try {
     viewport: { width: 393, height: 852 },
     locale: "zh-CN",
     deviceScaleFactor: 2,
+    ...(process.env.LUMO_MOBILE_IOS_WEB === "1" && { userAgent: devices["iPhone 13"].userAgent }),
     isMobile: true,
     hasTouch: true,
     ...(messageStatusOnly || taskStatesOnly || sessionRecoveryOnly || keyboardOnly
@@ -644,6 +679,42 @@ verification: try {
     assert.deepEqual(alerts, []);
     break verification;
   }
+  if (mermaidOnly) {
+    const scripts = [];
+    page.on("request", (request) => {
+      if (request.resourceType() === "script") scripts.push(new URL(request.url()).pathname);
+    });
+    await page.goto(address + "/#/chat/mermaid-qa");
+    const diagram = page.getByRole("img", { name: "Mermaid 流程图", exact: true });
+    await diagram.waitFor();
+    assert.equal(await diagram.locator(".node").count(), 7);
+    assert.equal(await diagram.locator(".flowchart-link").count(), 6);
+    assert.equal(scripts.filter((path) => /\/mermaid-runtime-[^/]+\.js$/.test(path)).length, 1);
+    assert.equal(
+      scripts.some((path) => /\/flowDiagram-/.test(path)),
+      false,
+    );
+    const conversationUrl = page.url();
+    await page.getByRole("button", { name: "全屏查看流程图", exact: true }).click();
+    const preview = page.getByRole("dialog", { name: "流程图预览", exact: true });
+    await preview.waitFor();
+    await preview.getByRole("button", { name: "放大流程图", exact: true }).click();
+    assert.equal(await preview.getByRole("button", { name: "适合窗口" }).textContent(), "125%");
+    await page.screenshot({ path: capture("mobile-mermaid-fullscreen") });
+    await page.goBack();
+    await preview.waitFor({ state: "hidden" });
+    assert.equal(page.url(), conversationUrl);
+    await diagram.waitFor();
+    await page.getByRole("button", { name: "查看流程图源码", exact: true }).click();
+    assert.equal(await page.locator("figure pre").textContent(), mermaidSource);
+    await page.getByRole("button", { name: "查看流程图", exact: true }).click();
+    await diagram.waitFor();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(alerts, []);
+    console.log("PASS: mobile conversation renders the Mermaid flowchart from one runtime chunk");
+    console.log("PASS: full-screen Mermaid zoom and browser Back preserve the conversation");
+    break verification;
+  }
   await page.goto(sharesOnly ? address + "/#/chat/share-qa" : address);
   if (fileDiffOnly) {
     await verifyMobileFileDiff({
@@ -670,6 +741,10 @@ verification: try {
     await more();
     await button("分享当前会话").click();
     await button("从这里选到最后一条").waitFor();
+    const header = page.getByTestId("mobile-page-header");
+    const selectionHeading = header.getByRole("heading", { name: "选择分享消息", exact: true });
+    const leadingEdge = (await selectionHeading.boundingBox())?.x;
+    assert.equal(await header.count(), 1);
     assert(await history.evaluate((node) => node === window.shareQaHistory));
     assert(await bodyText.evaluate((node) => node === window.shareQaMarkdown));
     assert.doesNotMatch(await reviewed.innerText(), /\*\*|`保留代码`/);
@@ -679,6 +754,7 @@ verification: try {
     const selectAll = page.getByRole("switch", { name: "全选消息", exact: true });
     if (!(await selectAll.isChecked())) await selectAll.click();
     await history.locator("#conversation-message-excluded").getByRole("checkbox").click();
+    await page.screenshot({ path: capture("mobile-share-selection") });
     const selectText = async (locator, value) =>
       locator.evaluate((node, text) => {
         node.scrollIntoView({ block: "center" });
@@ -709,6 +785,10 @@ verification: try {
     if (await page.evaluate(() => !!CSS.highlights && typeof Highlight !== "undefined"))
       assert.deepEqual(await highlights(), ["内部项目代号"]);
     await button("预览分享").click();
+    const previewHeading = header.getByRole("heading", { name: "分享预览", exact: true });
+    await previewHeading.waitFor();
+    assert.equal(await header.count(), 1);
+    assert.equal((await previewHeading.boundingBox())?.x, leadingEdge);
     const preview = page.locator('[data-share-row="reviewed"]').last();
     const branded = page.locator('[data-share-row="branded"]').last();
     await branded.getByText("Codex", { exact: true }).waitFor();
@@ -787,6 +867,10 @@ verification: try {
     await more();
     await button("设置").click();
     await button("分享管理").click();
+    const managerHeading = header.getByRole("heading", { name: "分享管理", exact: true });
+    await managerHeading.waitFor();
+    assert.equal(await header.count(), 1);
+    assert.equal((await managerHeading.boundingBox())?.x, leadingEdge);
     await page.getByText("移动端会话分享验收", { exact: true }).last().waitFor();
     const beforeExpiry = await page.getByText(/^到期 \d/).innerText();
     await button("编辑到期时间").click();
@@ -2071,7 +2155,7 @@ verification: try {
   assert.equal(await drawer.getByRole("textbox", { name: "搜索会话", exact: true }).count(), 0);
   assert.equal(await drawer.getByRole("heading", { name: "会话", exact: true }).count(), 1);
   const newBounds = await drawer.getByRole("button", { name: "新对话", exact: true }).boundingBox();
-  const allBounds = await drawer.getByRole("button", { name: "全部", exact: true }).boundingBox();
+  const allBounds = await drawer.getByRole("tab", { name: "全部", exact: true }).boundingBox();
   assert.ok(newBounds.y + newBounds.height <= allBounds.y);
   if (engine === "chromium") {
     const cdp = await context.newCDPSession(page);
@@ -2137,20 +2221,20 @@ verification: try {
   await drawer.getByRole("button", { name: "管理会话：手机端管理验收", exact: true }).click();
   await page.getByRole("button", { name: "归档会话", exact: true }).click();
   await page.getByRole("button", { name: "归档会话", exact: true }).waitFor({ state: "hidden" });
-  await drawer.getByRole("button", { name: "已归档", exact: true }).click();
+  await drawer.getByRole("tab", { name: "已归档", exact: true }).click();
   await page.getByRole("button", { name: "搜索会话", exact: true }).click();
   await page.waitForFunction(() => location.hash.startsWith("#/search"));
   await page.getByRole("textbox", { name: "搜索会话", exact: true }).waitFor();
   assert.equal(await drawer.count(), 0);
   await verifyMobileSearchNavigation(page);
-  await page.getByRole("button", { name: "已归档", exact: true }).click();
+  await page.getByRole("tab", { name: "已归档", exact: true }).click();
   await page.getByRole("textbox", { name: "搜索会话" }).fill("管理验收");
-  await page.getByRole("button", { name: "进行中", exact: true }).click();
+  await page.getByRole("tab", { name: "进行中", exact: true }).click();
   assert.equal(
     await page.getByRole("button", { name: "打开会话：手机端管理验收", exact: true }).count(),
     0,
   );
-  await page.getByRole("button", { name: "已归档", exact: true }).click();
+  await page.getByRole("tab", { name: "已归档", exact: true }).click();
   const projectLabel =
     useHub.getState().workspaces.find((w) => w.id === useHub.getState().sessions[0].workspaceId)
       ?.name || "未关联项目";
@@ -2166,7 +2250,7 @@ verification: try {
   await page.screenshot({ path: capture("mobile-search-page") });
   await page.reload();
   await page.getByRole("textbox", { name: "搜索会话", exact: true }).waitFor();
-  await page.getByRole("button", { name: "已归档", exact: true }).click();
+  await page.getByRole("tab", { name: "已归档", exact: true }).click();
   await page.getByRole("textbox", { name: "搜索会话", exact: true }).fill("管理验收");
   console.log(
     "PASS: dedicated search route, archived/active filters, conversation/project name search without project chips and refresh",
@@ -2176,7 +2260,7 @@ verification: try {
   await editModal.getByRole("button", { name: "恢复会话", exact: true }).click();
   await editModal.waitFor({ state: "hidden" });
   assert.equal(await searchInput.inputValue(), "管理验收");
-  await page.getByRole("button", { name: "全部", exact: true }).click();
+  await page.getByRole("tab", { name: "全部", exact: true }).click();
   await page.getByRole("button", { name: "打开会话：手机端管理验收", exact: true }).click();
   await manageCurrent();
   await editModal.getByRole("button", { name: "删除会话", exact: true }).click();
@@ -2359,7 +2443,7 @@ verification: try {
     result: await dispatch({ type: "request", method: "snapshot", args: { sessionId: demo.id } }),
   });
   await listButton.click();
-  await drawer.getByRole("button", { name: "全部", exact: true }).click();
+  await drawer.getByRole("tab", { name: "全部", exact: true }).click();
   const demoRow = drawer.getByRole("button", { name: `打开会话：${demoName}`, exact: true });
   await demoRow.waitFor();
   await capturePanel("mobile-sidebar-compact");

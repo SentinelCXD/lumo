@@ -86,7 +86,8 @@ async fn dispatch(app: &AppHandle, method: &str, params: Value) -> Result<Value,
                     "background_runs_v1",
                     "native_composer_v1",
                     "native_conversations_v1",
-                    "team_collaboration_v1"
+                    "team_collaboration_v1",
+                    "team_chat_v1"
                 ]
             }))
         }
@@ -108,8 +109,37 @@ async fn dispatch(app: &AppHandle, method: &str, params: Value) -> Result<Value,
             crate::team_collaboration::refresh(app).await
         }
         "collaboration.state" => crate::team_collaboration::state(app),
+        "collaboration.delivery" => crate::team_collaboration::delivery_access(app, &params).await,
         "collaboration.context" => {
             crate::team_collaboration::private_context::dispatch(app, &params).await
+        }
+        "collaboration.chat.state" => crate::team_collaboration::chat::state(
+            app,
+            params["teamId"].as_str().map(str::to_owned),
+            params["before"].as_i64(),
+        ),
+        "collaboration.chat.send" => {
+            let team = params["teamId"].as_str().ok_or("请选择团队群聊")?;
+            let draft = serde_json::from_value(params["draft"].clone()).map_err(|_| "群消息格式无效")?;
+            crate::team_collaboration::chat::enqueue(app, team, draft)?;
+            Ok(json!({"queued":true}))
+        }
+        "collaboration.chat.file" => {
+            let team = params["teamId"].as_str().ok_or("请选择团队群聊")?;
+            let message = params["messageId"].as_str().ok_or("请选择群消息")?;
+            let file = params["file"].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or("请选择附件")?;
+            let data = crate::team_collaboration::chat_files::fetch(app,team,message,file).await?;
+            Ok(json!({"data":data}))
+        }
+        "collaboration.chat.reply_settings" => {
+            let team = params["teamId"].as_str().ok_or("请选择团队群聊")?;
+            crate::team_collaboration::chat_reply::configure(app, team, params.get("settings")).await
+        }
+        "collaboration.chat.read" => {
+            let team = params["teamId"].as_str().ok_or("请选择团队群聊")?;
+            let seq = params["seq"].as_i64().ok_or("群消息序号无效")?;
+            crate::team_collaboration::chat::mark_read(app, team, seq)?;
+            Ok(json!({"ok":true}))
         }
         "collaboration.command" => {
             crate::team_collaboration::command(
@@ -142,14 +172,20 @@ fn shutdown(app: &AppHandle, code: i32) {
 
 pub fn start(app: AppHandle, root: PathBuf) {
     tauri::async_runtime::spawn(async move {
-        let result = serve(app.clone(), &root).await;
+        let result = serve(&app, &root).await;
         // Windows may terminate the native loop without delivering RunEvent::Exit
         // in a noninteractive session. The app still owns the data lease here.
         #[cfg(windows)]
         remove_endpoint(&root);
         match result {
-            Ok(()) => shutdown(&app, 0),
+            Ok(reason) => {
+                app.state::<crate::diagnostics::Diagnostics>()
+                    .phase(reason, std::time::Instant::now());
+                shutdown(&app, 0);
+            }
             Err(error) => {
+                app.state::<crate::diagnostics::Diagnostics>()
+                    .outcome("host_start_failed", std::time::Instant::now(), false);
                 eprintln!("无法运行 Lumo Host：{error}");
                 shutdown(&app, 1);
             }
@@ -157,13 +193,37 @@ pub fn start(app: AppHandle, root: PathBuf) {
     });
 }
 
-async fn serve(app: AppHandle, root: &Path) -> Result<(), String> {
+async fn serve(app: &AppHandle, root: &Path) -> Result<&'static str, String> {
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
     #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .map_err(|error| error.to_string())?;
+    let host = async {
+        loop {
+            match listen(app, root).await {
+                Ok(()) => return Ok("host_exit_shutdown"),
+                Err(error) if app.state::<Presentation>().background() => return Err(error),
+                Err(_) => {
+                    app.state::<crate::diagnostics::Diagnostics>()
+                        .outcome("host_start_retry", std::time::Instant::now(), false);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
+        }
+    };
+    #[cfg(unix)]
+    return tokio::select! {
+        result = host => result,
+        _ = terminate.recv() => Ok("host_exit_sigterm"),
+        _ = interrupt.recv() => Ok("host_exit_sigint"),
+    };
+    #[cfg(not(unix))]
+    host.await
+}
+
+async fn listen(app: &AppHandle, root: &Path) -> Result<(), String> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|error| error.to_string())?;
@@ -177,18 +237,13 @@ async fn serve(app: AppHandle, root: &Path) -> Result<(), String> {
         &Endpoint::path(root),
         &serde_json::to_value(&endpoint).map_err(|error| error.to_string())?,
     )?;
-    let serve = host_transport::serve(listener, endpoint, move |method, params| {
+    let diagnostics = app.state::<crate::diagnostics::Diagnostics>();
+    let app = app.clone();
+    host_transport::serve(listener, endpoint, &diagnostics, move |method, params| {
         let app = app.clone();
         async move { dispatch(&app, &method, params).await }
-    });
-    #[cfg(unix)]
-    return tokio::select! {
-        result = serve => result,
-        _ = terminate.recv() => Ok(()),
-        _ = interrupt.recv() => Ok(()),
-    };
-    #[cfg(not(unix))]
-    serve.await
+    })
+    .await
 }
 
 #[cfg(test)]
